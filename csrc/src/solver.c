@@ -118,6 +118,16 @@ typedef struct {
      * >0 说明方程集刚变过一次、初值离真解较远，调用方应给 Newton 更多步。 */
     int cpl_released;
 
+    /* 两端是否把「紧邻接触的两个自由节点」的连续性行排除出收敛判据。
+     * 默认排除（金属电极/半导体界面的积累层网格解析不了，行残差是
+     * 离散噪声）；只有端点本身是有源半导体（is_gen）且启用了有限 SRV
+     * 时才不排除 —— 那时该行是真实的表面复合边界方程，排除会把电流
+     * 不守恒也一并放行（FG026 的 Jsc 因此少 34%，且对 SRV 无响应）。 */
+    int     iface_excl[2];
+    /* 两端第一个/最后一个自由节点（不含被提升为 bc 的接触层节点）。
+     * 有限 SRV 就作用在这两个节点的少子边界通量上。 */
+    int     free_first, free_last;
+
     double  u_bc[2];
     double  wn_bc[2];
     double  wp_bc[2];
@@ -167,47 +177,17 @@ static void node_dens(const pvk_model* m, int i, const double* u,
     *pout = m->Nv[i] * exp(ep);
 }
 
-/* 有限表面复合速度的少子边界行：J_in = S·(c_s - c0)（Atlas surf.recomb 口径）。
- *
- * 返回被替换的行：0=不换（走默认双钉扎/无限复合），1=电子行，2=空穴行；
- * 行值写进 *row（已除 hc，量纲 cm⁻³s⁻¹），与体内连续性行同尺度。
- * 仅作用于器件两端节点（i==0 / i==n-1）：金属接触层内部的 bc 节点仍钉死。 */
-static int srv_minority_row(const pvk_model* m, const double* u, int i, int e,
-                            double* row) {
-    if (!(m->srv[e] > 0.0)) return 0;
-    int n = m->n;
-    int left = (e == 0);
-    if (left ? (i != 0) : (i != n - 1)) return 0;
-    int j = left ? i + 1 : i - 1;
-    if (j < 0 || j >= n) return 0;
-
-    double nn_i, pp_i, nn_j, pp_j;
-    node_dens(m, i, u, &nn_i, &pp_i);
-    node_dens(m, j, u, &nn_j, &pp_j);
-
-    double h = left ? m->h[i] : m->h[j];
-    double du = u[j] - u[i];
-    double dn = du + (m->chis[j] - m->chis[i]) + log(m->Nc[j] / m->Nc[i]);
-    double dp = du + (m->chis[j] - m->chis[i])
-                + (m->egs[j] - m->egs[i]) + log(m->Nv[i] / m->Nv[j]);
-    double mu_n = left ? m->mun[j] : m->mun[i];
-    double mu_p = left ? m->mup[j] : m->mup[i];
-    double jn = mu_n * m->Vt / h * (nn_j * bern(dn) - nn_i * bern(-dn));
-    double jp = mu_p * m->Vt / h * (pp_i * bern(dp) - pp_j * bern(-dp));
-    /* 流入器件的方向：左端 +x、右端 -x */
-    double jin_n = left ? jn : -jn;
-    double jin_p = left ? jp : -jp;
-
-    double ni = m->ni[i] > 0.0 ? m->ni[i] : 1.0;
-    double S = m->srv[e];
-    if (nn_i >= pp_i) {                    /* 电子多数 → 空穴按 SRV */
-        double p0 = ni * ni / (nn_i > 1e-30 ? nn_i : 1e-30);
-        *row = (jin_p - S * (pp_i - p0)) / m->hc[i];
-        return 2;
+/* 端面表面复合的**外流**粒子通量（cm⁻²s⁻¹，正数 = 载流子离开器件）：
+ *    J_out = S·(c_s - c0)，c_s 取端部第一个自由节点的少子密度。
+ * 只在「端点本身就是半导体」的裸结 deck 上启用（srv>0）；金属电极
+ * deck 的 srv 恒为 0，走原来的接触层处理。 */
+static double srv_out_flux(double S, double ni, double n_i, double p_i) {
+    if (n_i >= p_i) {                       /* 电子多数 → 空穴少子 */
+        double p0 = ni * ni / (n_i > 1e-30 ? n_i : 1e-30);
+        return S * (p_i - p0);
     }
-    double n0 = ni * ni / (pp_i > 1e-30 ? pp_i : 1e-30);   /* 空穴多数 → 电子 */
-    *row = (jin_n - S * (nn_i - n0)) / m->hc[i];
-    return 1;
+    double n0 = ni * ni / (p_i > 1e-30 ? p_i : 1e-30);   /* 空穴多数 → 电子 */
+    return S * (n_i - n0);
 }
 
 /* 连续方程行的归一尺度：max(本载流子边通量, 总电流, 全器件源项)/hc。
@@ -321,12 +301,14 @@ static double residual(const pvk_model* m, const double* u, double* r,
     int first_free = -1, first_free2 = -1, last_free = -1, last_free2 = -1;
     if (rel_out) {
         int cnt = 0;
+        if (m->iface_excl[0])
         for (int i = 0; i < n && cnt < 2; i++) {
             if (m->bc[i] || m->cpl[i]) continue;
             if (cnt == 0) first_free = i; else first_free2 = i;
             cnt++;
         }
         cnt = 0;
+        if (m->iface_excl[1])
         for (int i = n - 1; i >= 0 && cnt < 2; i--) {
             if (m->bc[i] || m->cpl[i]) continue;
             if (cnt == 0) last_free = i; else last_free2 = i;
@@ -337,19 +319,9 @@ static double residual(const pvk_model* m, const double* u, double* r,
     for (int i = 0; i < n; i++) {
         if (m->bc[i]) {
             int e = m->bc[i] - 1;
-            double mrow = 0.0;
-            int which = srv_minority_row(m, u, i, e, &mrow);
             r[i]           = u[i]           - m->u_bc[e];
-            if (which == 1) {              /* 少子是电子：电子行换成 SRV 通量 */
-                r[n + i]     = mrow;
-                r[2 * n + i] = u[2 * n + i] - m->wp_bc[e];
-            } else if (which == 2) {       /* 少子是空穴 */
-                r[n + i]     = u[n + i]     - m->wn_bc[e];
-                r[2 * n + i] = mrow;
-            } else {
-                r[n + i]     = u[n + i]     - m->wn_bc[e];
-                r[2 * n + i] = u[2 * n + i] - m->wp_bc[e];
-            }
+            r[n + i]       = u[n + i]       - m->wn_bc[e];
+            r[2 * n + i]   = u[2 * n + i]   - m->wp_bc[e];
             double a = fabs(r[i]);
             if (fabs(r[n+i]) > a) a = fabs(r[n+i]);
             if (fabs(r[2*n+i]) > a) a = fabs(r[2*n+i]);
@@ -420,6 +392,24 @@ static double residual(const pvk_model* m, const double* u, double* r,
                      (pbuf[i] * bern(dpR) - pbuf[i+1] * bern(-dpR));
         double jpL = m->mup[i] * m->Vt / hL *
                      (pbuf[i-1] * bern(dpL) - pbuf[i] * bern(-dpL));
+
+        /* ---- 有限表面复合（端点即半导体的裸结 deck）----
+         * 端部第一个自由节点的**少子**边界通量改用 J_surf = S·(c-c0)，
+         * 不再用它与钉扎节点之间的 SG 通量：那条边落在网格解析不了的
+         * 表面边界层里（2 nm 尺度，德拜/扩散长度都远小于它）。
+         * 多数载流子仍走 SG（ohmic 电流不受影响）。
+         * 符号：外流方向左端 -x、右端 +x。电子电流取 +x 为正、空穴同号，
+         * 所以左端 jpL=-fo（空穴少子）、jnL=+fo（电子少子）；右端反之。 */
+        if (m->srv[0] > 0.0 && i == m->free_first) {
+            double fo = srv_out_flux(m->srv[0], m->ni[i], nbuf[i], pbuf[i]);
+            if (nbuf[i] >= pbuf[i]) jpL = -fo;   /* 空穴少子 */
+            else                    jnL = fo;    /* 电子少子 */
+        }
+        if (m->srv[1] > 0.0 && i == m->free_last) {
+            double fo = srv_out_flux(m->srv[1], m->ni[i], nbuf[i], pbuf[i]);
+            if (nbuf[i] >= pbuf[i]) jpR = fo;
+            else                    jnR = -fo;
+        }
 
         /* ---- 接触层隐式处理 ----
          * 电极旁的积累层德拜长度可到 0.1 nm，网格（哪怕 refine=2 的
@@ -588,19 +578,9 @@ static void residual_local(const pvk_model* m, const double* u, int i,
 
     if (m->bc[i]) {
         int e = m->bc[i] - 1;
-        double mrow = 0.0;
-        int which = srv_minority_row(m, u, i, e, &mrow);
-        out[0] = u[i] - m->u_bc[e];
-        if (which == 1) {
-            out[1] = mrow;
-            out[2] = u[2 * n + i] - m->wp_bc[e];
-        } else if (which == 2) {
-            out[1] = u[n + i] - m->wn_bc[e];
-            out[2] = mrow;
-        } else {
-            out[1] = u[n + i]     - m->wn_bc[e];
-            out[2] = u[2 * n + i] - m->wp_bc[e];
-        }
+        out[0] = u[i]           - m->u_bc[e];
+        out[1] = u[n + i]       - m->wn_bc[e];
+        out[2] = u[2 * n + i]   - m->wp_bc[e];
         return;
     }
 
@@ -650,6 +630,18 @@ static void residual_local(const pvk_model* m, const double* u, int i,
     double jpL = m->mup[i] * m->Vt / hL *
                  (pbuf[i-1] * bern(dpL) - pbuf[i] * bern(-dpL));
     double src = rnet[i] - m->G[i];
+
+    /* 有限表面复合：与 residual() 中的边界通量替换逐项一致 */
+    if (m->srv[0] > 0.0 && i == m->free_first) {
+        double fo = srv_out_flux(m->srv[0], m->ni[i], nbuf[i], pbuf[i]);
+        if (nbuf[i] >= pbuf[i]) jpL = -fo;
+        else                    jnL = fo;
+    }
+    if (m->srv[1] > 0.0 && i == m->free_last) {
+        double fo = srv_out_flux(m->srv[1], m->ni[i], nbuf[i], pbuf[i]);
+        if (nbuf[i] >= pbuf[i]) jpR = fo;
+        else                    jnR = -fo;
+    }
 
     if (m->eq_minority) {
         int e_deg = (nbuf[i] < 1e-6 * pbuf[i]) || (nbuf[i] < 1e-20 * m->ni[i]);
@@ -1008,6 +1000,11 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     const double* gopt = ctx->state.fields[PVK_FIELD_G_OPT];
     m->srv[0] = 0.0;
     m->srv[1] = 0.0;
+    /* 默认保留旧的「界面两节点不参与判据」行为；只有端点本身是半导体
+     * 且启用了有限 SRV 时，才把第一个自由节点的少子边界行纳入判据
+     * （那行现在是真实的表面复合边界方程，不是网格噪声）。 */
+    m->iface_excl[0] = 1;
+    m->iface_excl[1] = 1;
 
     for (int i = 0; i < n; i++) {
         int li = ctx->mesh.node_layer[i];
@@ -1051,9 +1048,16 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         } else {
             m->bc[i] = 0;
         }
-        /* 端面 SRV：取该端边界节点所属层的 srv_cm_s（0 保持无限复合） */
-        if (m->bc[i] && dev->layers[li].srv_cm_s > m->srv[m->bc[i] - 1])
-            m->srv[m->bc[i] - 1] = dev->layers[li].srv_cm_s;
+        /* 端面 SRV：只取器件两个端点节点自己所属层的 srv_cm_s
+         * （0 保持无限复合）。金属电极层的边界节点不参与有限 SRV：
+         * 那种 deck 的少子复合发生在电极/半导体界面，由接触层隐式处理，
+         * 不在本机制的覆盖范围（端点必须是 is_gen 的有源半导体）。 */
+        if ((i == 0 || i == n - 1) && dev->layers[li].srv_cm_s > 0.0 &&
+            dev->layers[li].is_gen) {
+            int e = m->bc[i] - 1;
+            m->srv[e] = dev->layers[li].srv_cm_s;
+            m->iface_excl[e] = 0;
+        }
 
         if (i == 0) {
             m->hc[i] = 0.5 * m->h[0];
@@ -1109,6 +1113,9 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         int first_free = -1, last_free = -1;
         for (int i = 0; i < n; i++) if (!m->bc[i]) { first_free = i; break; }
         for (int i = n - 1; i >= 0; i--) if (!m->bc[i]) { last_free = i; break; }
+        /* 端点若是半导体（裸 p-n 结），最内侧的钉扎节点（由下面“首个自由
+         * 节点提升为边界”得到）就是有限 SRV 的施加位置；金属电极 deck
+         * 的 srv 恒为 0，不受影响。 */
         if (first_free > 0 &&
             first_free + 1 < n && !m->bc[first_free + 1] &&
             m->node_layer[first_free + 1] == m->node_layer[first_free])
@@ -1118,6 +1125,11 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             m->node_layer[last_free - 1] == m->node_layer[last_free])
             m->bc[last_free] = m->bc[last_free + 1];
     }
+
+    m->free_first = -1;
+    m->free_last = -1;
+    for (int k = 0; k < n; k++) if (!m->bc[k]) { m->free_first = k; break; }
+    for (int k = n - 1; k >= 0; k--) if (!m->bc[k]) { m->free_last = k; break; }
 
     m->u_bc[0]  = 0.0;
     m->u_bc[1]  = m->psi_a / Vt;
@@ -2115,6 +2127,21 @@ static void fill_fields(pvk_ctx* ctx, pvk_model* m, const double* u,
         int pinR = m->bc[i+1] || m->cpl[i+1];
         if (pinL && !pinR && iL < 0) iL = i;
         if (!pinL && pinR) iR = i;
+    }
+    /* 有限 SRV：终端电流的少子分量改用表面复合通量 S·(c-c0)，
+     * 与 residual()/residual_local() 里的边界方程保持一致。否则取到的
+     * 是边界层内的 SG 通量，两端终端电流会对不上。 */
+    if (iL >= 0 && m->srv[0] > 0.0) {
+        int k = iL + 1;
+        double fo = srv_out_flux(m->srv[0], m->ni[k], nbuf[k], pbuf[k]);
+        if (nbuf[k] >= pbuf[k]) jpe[iL] = fo * PVK_Q_C * 1000.0;
+        else                    jne[iL] = -fo * PVK_Q_C * 1000.0;
+    }
+    if (iR >= 0 && m->srv[1] > 0.0) {
+        int k = iR;
+        double fo = srv_out_flux(m->srv[1], m->ni[k], nbuf[k], pbuf[k]);
+        if (nbuf[k] >= pbuf[k]) jpe[iR] = -fo * PVK_Q_C * 1000.0;
+        else                    jne[iR] = fo * PVK_Q_C * 1000.0;
     }
     if (J_out) {
         if (iL >= 0 && iR >= 0) {
