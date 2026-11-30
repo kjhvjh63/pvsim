@@ -65,6 +65,10 @@ typedef struct {
     int    is_contact;             /* bool-ish, 0/1 */
     int    is_gen;                 /* bool-ish, 0/1 */
     double b_rad_cm3_s;            /* 辐射复合系数 B：R_rad = B*(n*p - ni^2)，0=关闭 */
+    /* 端面（ohmic 接触）表面复合速度 cm/s：0 = 无限（旧行为，少子钉在平衡值）；
+     * >0 时边界少子改为 J_in = S·(p_s - p0) 的 Robin 条件（Atlas surf.recomb
+     * 口径），用于对齐「无 BSF 的裸同质结」这类对表面复合极敏感的器件。 */
+    double srv_cm_s;
 } pvk_layer;
 
 /* ------------------------------------------------------------ */

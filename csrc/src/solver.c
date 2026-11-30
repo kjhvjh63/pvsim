@@ -121,6 +121,9 @@ typedef struct {
     double  u_bc[2];
     double  wn_bc[2];
     double  wp_bc[2];
+    /* 两端接触的有限表面复合速度 cm/s（0=无限，保持旧行为）。取该端
+     * 边界节点所在层的 srv_cm_s。 */
+    double  srv[2];
 } pvk_model;
 
 /* ─────────────────────────────────────────────────────────────────────
@@ -162,6 +165,49 @@ static void node_dens(const pvk_model* m, int i, const double* u,
     ep = clampd(ep, -280.0, 280.0);
     *nout = m->Nc[i] * exp(en);
     *pout = m->Nv[i] * exp(ep);
+}
+
+/* 有限表面复合速度的少子边界行：J_in = S·(c_s - c0)（Atlas surf.recomb 口径）。
+ *
+ * 返回被替换的行：0=不换（走默认双钉扎/无限复合），1=电子行，2=空穴行；
+ * 行值写进 *row（已除 hc，量纲 cm⁻³s⁻¹），与体内连续性行同尺度。
+ * 仅作用于器件两端节点（i==0 / i==n-1）：金属接触层内部的 bc 节点仍钉死。 */
+static int srv_minority_row(const pvk_model* m, const double* u, int i, int e,
+                            double* row) {
+    if (!(m->srv[e] > 0.0)) return 0;
+    int n = m->n;
+    int left = (e == 0);
+    if (left ? (i != 0) : (i != n - 1)) return 0;
+    int j = left ? i + 1 : i - 1;
+    if (j < 0 || j >= n) return 0;
+
+    double nn_i, pp_i, nn_j, pp_j;
+    node_dens(m, i, u, &nn_i, &pp_i);
+    node_dens(m, j, u, &nn_j, &pp_j);
+
+    double h = left ? m->h[i] : m->h[j];
+    double du = u[j] - u[i];
+    double dn = du + (m->chis[j] - m->chis[i]) + log(m->Nc[j] / m->Nc[i]);
+    double dp = du + (m->chis[j] - m->chis[i])
+                + (m->egs[j] - m->egs[i]) + log(m->Nv[i] / m->Nv[j]);
+    double mu_n = left ? m->mun[j] : m->mun[i];
+    double mu_p = left ? m->mup[j] : m->mup[i];
+    double jn = mu_n * m->Vt / h * (nn_j * bern(dn) - nn_i * bern(-dn));
+    double jp = mu_p * m->Vt / h * (pp_i * bern(dp) - pp_j * bern(-dp));
+    /* 流入器件的方向：左端 +x、右端 -x */
+    double jin_n = left ? jn : -jn;
+    double jin_p = left ? jp : -jp;
+
+    double ni = m->ni[i] > 0.0 ? m->ni[i] : 1.0;
+    double S = m->srv[e];
+    if (nn_i >= pp_i) {                    /* 电子多数 → 空穴按 SRV */
+        double p0 = ni * ni / (nn_i > 1e-30 ? nn_i : 1e-30);
+        *row = (jin_p - S * (pp_i - p0)) / m->hc[i];
+        return 2;
+    }
+    double n0 = ni * ni / (pp_i > 1e-30 ? pp_i : 1e-30);   /* 空穴多数 → 电子 */
+    *row = (jin_n - S * (nn_i - n0)) / m->hc[i];
+    return 1;
 }
 
 /* 连续方程行的归一尺度：max(本载流子边通量, 总电流, 全器件源项)/hc。
@@ -291,9 +337,19 @@ static double residual(const pvk_model* m, const double* u, double* r,
     for (int i = 0; i < n; i++) {
         if (m->bc[i]) {
             int e = m->bc[i] - 1;
+            double mrow = 0.0;
+            int which = srv_minority_row(m, u, i, e, &mrow);
             r[i]           = u[i]           - m->u_bc[e];
-            r[n + i]       = u[n + i]       - m->wn_bc[e];
-            r[2 * n + i]   = u[2 * n + i]   - m->wp_bc[e];
+            if (which == 1) {              /* 少子是电子：电子行换成 SRV 通量 */
+                r[n + i]     = mrow;
+                r[2 * n + i] = u[2 * n + i] - m->wp_bc[e];
+            } else if (which == 2) {       /* 少子是空穴 */
+                r[n + i]     = u[n + i]     - m->wn_bc[e];
+                r[2 * n + i] = mrow;
+            } else {
+                r[n + i]     = u[n + i]     - m->wn_bc[e];
+                r[2 * n + i] = u[2 * n + i] - m->wp_bc[e];
+            }
             double a = fabs(r[i]);
             if (fabs(r[n+i]) > a) a = fabs(r[n+i]);
             if (fabs(r[2*n+i]) > a) a = fabs(r[2*n+i]);
@@ -532,9 +588,19 @@ static void residual_local(const pvk_model* m, const double* u, int i,
 
     if (m->bc[i]) {
         int e = m->bc[i] - 1;
-        out[0] = u[i]         - m->u_bc[e];
-        out[1] = u[n + i]     - m->wn_bc[e];
-        out[2] = u[2 * n + i] - m->wp_bc[e];
+        double mrow = 0.0;
+        int which = srv_minority_row(m, u, i, e, &mrow);
+        out[0] = u[i] - m->u_bc[e];
+        if (which == 1) {
+            out[1] = mrow;
+            out[2] = u[2 * n + i] - m->wp_bc[e];
+        } else if (which == 2) {
+            out[1] = u[n + i] - m->wn_bc[e];
+            out[2] = mrow;
+        } else {
+            out[1] = u[n + i]     - m->wn_bc[e];
+            out[2] = u[2 * n + i] - m->wp_bc[e];
+        }
         return;
     }
 
@@ -940,6 +1006,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->cpl_frozen = 0;
 
     const double* gopt = ctx->state.fields[PVK_FIELD_G_OPT];
+    m->srv[0] = 0.0;
+    m->srv[1] = 0.0;
 
     for (int i = 0; i < n; i++) {
         int li = ctx->mesh.node_layer[i];
@@ -983,6 +1051,9 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         } else {
             m->bc[i] = 0;
         }
+        /* 端面 SRV：取该端边界节点所属层的 srv_cm_s（0 保持无限复合） */
+        if (m->bc[i] && dev->layers[li].srv_cm_s > m->srv[m->bc[i] - 1])
+            m->srv[m->bc[i] - 1] = dev->layers[li].srv_cm_s;
 
         if (i == 0) {
             m->hc[i] = 0.5 * m->h[0];
