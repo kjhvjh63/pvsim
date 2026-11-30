@@ -966,14 +966,19 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->egs[i]  = eg_i / Vt;
         m->G[i]    = gopt ? fmax(gopt[i], 0.0) : 0.0;
 
-        /* 电极层（is_contact）当作理想电极处理：整层钉在电极电位上，
-         * 不参与有限载流子的漂移扩散求解。否则少数载流子会掉到
-         * 1e-40 以下，连续性方程在数值上退化成零方程。 */
+        /* 电极层（is_contact 且 is_gen=0，如 FTO/Au）当作理想电极处理：
+         * 整层钉在电极电位上，不参与有限载流子的漂移扩散求解。否则少数
+         * 载流子会掉到 1e-40 以下，连续性方程在数值上退化成零方程。
+         *
+         * 半导体接触层（is_contact 且 is_gen=1，如裸 p-n 结 deck 的 n-Si /
+         * p-Si）本身就是器件的有源区，只在两端边界节点钉扎，层内照常按
+         * 漂移扩散求解——否则整段掺杂层被当电极钉死，光生载流子无处收集
+         * （Jsc≈0，且暗态 J-V 表现为纯二极管）。 */
         if (i == 0) {
             m->bc[i] = 1;
         } else if (i == n - 1) {
             m->bc[i] = 2;
-        } else if (dev->layers[li].is_contact) {
+        } else if (dev->layers[li].is_contact && !dev->layers[li].is_gen) {
             m->bc[i] = (li * 2 < dev->n_layers) ? 1 : 2;
         } else {
             m->bc[i] = 0;
@@ -1740,6 +1745,10 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
     int n = m->n;
     memset(m->cpl, 0, sizeof(unsigned char) * (size_t)n);
 
+    /* 只在「少数载流子数值上已经消失」的重掺杂层里整层钉扎（电极/简并层）：
+     * 这类节点的连续性方程退化成 0=0，不钉会把雅可比搞奇异。
+     * 少子密度 >= 1 cm⁻³ 的半导体层（如裸 p-n 结 deck 的 1e15 n-Si/p-Si）
+     * 是真正的有源区，必须保留漂移扩散——否则光生载流子无处收集（Jsc≈0）。 */
     int i = 0;
     while (i < n && m->bc[i]) i++;
     if (i < n) {
@@ -1749,6 +1758,7 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
             eq_dens(m, i, u[i], &nn, &pp);
             thr = 1e3 * (m->ni[i] > 1.0 ? m->ni[i] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
+            if (fmin(nn, pp) > 1.0) break;      /* 少子可解：留给漂移扩散 */
             m->cpl[i] = 1;
             m->cpl_maj[i] = (nn >= pp) ? 1 : 2;
         }
@@ -1763,6 +1773,7 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
             eq_dens(m, j, u[j], &nn, &pp);
             thr = 1e3 * (m->ni[j] > 1.0 ? m->ni[j] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
+            if (fmin(nn, pp) > 1.0) break;      /* 同上：半导体层不整层钉 */
             m->cpl[j] = 2;
             m->cpl_maj[j] = (nn >= pp) ? 1 : 2;
         }
