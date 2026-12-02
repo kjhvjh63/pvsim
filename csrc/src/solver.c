@@ -1138,6 +1138,19 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->wp_bc[0] = 0.0;
     m->wp_bc[1] = -V_app / Vt;
 
+    /* Schottky 接触：接触层仍用半导体带参数，边界 ψ 按金属功函数平移。
+     * n/p 两型的接触载流子密度都归结为
+     *   n = Nc exp((ψ + χ + U_ref + φn)/Vt) = Nc exp(-(WF-χ)/Vt)
+     * 即 ψ = -WF - U_ref（阴极）、ψ = V_app - WF - U_ref（阳极），
+     * 与半导体类型无关。QFL 仍钉在电极费米能级。 */
+    if (ctx->last_bias.bc_type == 1) {
+        double wf_c = ctx->last_bias.work_fn_cathode_eV;
+        double wf_a = ctx->last_bias.work_fn_anode_eV;
+        m->u_bc[0] = (-wf_c - m->U_ref) / Vt;
+        m->psi_a   = V_app - wf_a - m->U_ref;
+        m->u_bc[1] = m->psi_a / Vt;
+    }
+
     if (getenv("PVK_DEBUG") && getenv("PVK_DEBUG_MODEL")) {
         fprintf(stderr, "[pvk] model homo=%g V=%g n=%d u_bc=%.4f/%.4f\n",
                 homo, V_app, n, m->u_bc[0], m->u_bc[1]);
