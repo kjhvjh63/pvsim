@@ -79,6 +79,15 @@ typedef struct {
     double T_K;
     int    nodes;
     double interface_refine;
+    /* conmob：全局浓度依赖迁移率（默认关；只作用于最小 Eg 吸收层）。
+     * 0 关闭；1 开启。参数为工程近似，后续可按 Atlas 材料库细化。 */
+    int    conmob;
+    double nref_n_cm3;
+    double nref_p_cm3;
+    double alpha_n;
+    double alpha_p;
+    double mu_max_n_cm2Vs;
+    double mu_max_p_cm2Vs;
 } pvk_device;
 
 /* ------------------------------------------------------------ */

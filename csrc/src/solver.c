@@ -89,6 +89,12 @@ typedef struct {
     double* Nv;
     double* mun;
     double* mup;
+    double* mun0;       /* conmob fallback base mobility */
+    double* mup0;
+    unsigned char* conmob_node;
+    int     conmob;
+    double  nref_n, nref_p, alpha_n, alpha_p;
+    double  mu_max_n, mu_max_p;
     double* taun;
     double* taup;
     double* brad;       /* 辐射复合系数 B，cm³/s（0=关闭；R_rad=B(np-ni²)） */
@@ -851,6 +857,8 @@ static void model_free(pvk_model* m) {
     pvk__free(m->eps);  pvk__free(m->chi); pvk__free(m->Eg);
     pvk__free(m->Nc);   pvk__free(m->Nv);
     pvk__free(m->mun);  pvk__free(m->mup);
+    pvk__free(m->mun0); pvk__free(m->mup0);
+    pvk__free(m->conmob_node);
     pvk__free(m->taun); pvk__free(m->taup); pvk__free(m->brad);
     pvk__free(m->Nd);   pvk__free(m->Na);
     pvk__free(m->G);    pvk__free(m->ni);
@@ -973,6 +981,17 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->Nv   = (double*)pvk__malloc(dn);
     m->mun  = (double*)pvk__malloc(dn);
     m->mup  = (double*)pvk__malloc(dn);
+    m->mun0 = (double*)pvk__malloc(dn);
+    m->mup0 = (double*)pvk__malloc(dn);
+    m->conmob_node = (unsigned char*)pvk__malloc((size_t)n);
+    m->conmob = dev->conmob ? 1 : 0;
+    m->nref_n = dev->nref_n_cm3 > 0 ? dev->nref_n_cm3 : 3e17;
+    m->nref_p = dev->nref_p_cm3 > 0 ? dev->nref_p_cm3 : 3e17;
+    m->alpha_n = dev->alpha_n > 0 ? dev->alpha_n : 1.0;
+    m->alpha_p = dev->alpha_p > 0 ? dev->alpha_p : 1.0;
+    m->mu_max_n = dev->mu_max_n_cm2Vs > 0 ? dev->mu_max_n_cm2Vs : 50.0;
+    m->mu_max_p = dev->mu_max_p_cm2Vs > 0 ? dev->mu_max_p_cm2Vs : 50.0;
+    if (m->conmob_node) memset(m->conmob_node, 0, (size_t)n);
     m->taun = (double*)pvk__malloc(dn);
     m->taup = (double*)pvk__malloc(dn);
     m->brad = (double*)pvk__malloc(dn);
@@ -987,7 +1006,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->cpl  = (unsigned char*)pvk__malloc(sizeof(unsigned char) * (size_t)n);
     m->cpl_maj = (unsigned char*)pvk__malloc(sizeof(unsigned char) * (size_t)n);
     if (!m->eps || !m->chi || !m->Eg || !m->Nc || !m->Nv || !m->mun ||
-        !m->mup || !m->taun || !m->taup || !m->brad || !m->Nd || !m->Na || !m->G ||
+        !m->mup || !m->mun0 || !m->mup0 || !m->conmob_node ||
+        !m->taun || !m->taup || !m->brad || !m->Nd || !m->Na || !m->G ||
         !m->ni || !m->chis || !m->egs || !m->hc || !m->bc || !m->cpl ||
         !m->cpl_maj) {
         model_free(m);
@@ -1006,6 +1026,18 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->iface_excl[0] = 1;
     m->iface_excl[1] = 1;
 
+    double conmob_eg_min = 0.0;
+    int conmob_has_abs = 0;
+    if (m->conmob) {
+        for (int li = 0; li < dev->n_layers; li++) {
+            const pvk_layer* L = &dev->layers[li];
+            if (!L->is_gen || L->is_contact || !(L->Eg_eV > 0)) continue;
+            if (!conmob_has_abs || L->Eg_eV < conmob_eg_min)
+                conmob_eg_min = L->Eg_eV;
+            conmob_has_abs = 1;
+        }
+    }
+
     for (int i = 0; i < n; i++) {
         int li = ctx->mesh.node_layer[i];
         if (li < 0 || li >= dev->n_layers) li = 0;
@@ -1021,6 +1053,11 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->Nv[i]   = L->Nv_cm3 > 0 ? L->Nv_cm3 : 1.0;
         m->mun[i]  = L->mun_cm2Vs > 0 ? L->mun_cm2Vs : 1e-6;
         m->mup[i]  = L->mup_cm2Vs > 0 ? L->mup_cm2Vs : 1e-6;
+        m->mun0[i] = m->mun[i];
+        m->mup0[i] = m->mup[i];
+        if (m->conmob && conmob_has_abs && L->is_gen && !L->is_contact &&
+            fabs(L->Eg_eV - conmob_eg_min) < 1e-9)
+            m->conmob_node[i] = 1;
         m->taun[i] = L->taun_s > 0 ? L->taun_s : 1e-12;
         m->taup[i] = L->taup_s > 0 ? L->taup_s : 1e-12;
         m->brad[i] = L->b_rad_cm3_s > 0 ? L->b_rad_cm3_s : 0.0;
@@ -1198,6 +1235,35 @@ static void dump_worst_rows(const pvk_model* m, const double* r,
     }
 }
 
+/* conmob：按局部载流子浓度更新吸收层节点的迁移率。
+ * 采用 Caughey-Thomas 型工程近似，mu0 为 layer 的常数迁移率；
+ * 只在 conmob_node=1 的节点更新，其余节点保持常数。 */
+static double conmob_mu(double mu0, double N, double nref, double alpha,
+                        double mu_max) {
+    if (!(mu0 > 0.0)) return mu0;
+    if (!isfinite(N) || N < 0.0) N = 0.0;
+    if (N > 1e25) N = 1e25;
+    if (!(nref > 0.0)) nref = 3e17;
+    if (!(alpha > 0.0)) alpha = 1.0;
+    if (!(mu_max > mu0)) mu_max = mu0;
+    double f = N / (N + nref);
+    double mu = mu0 + (mu_max - mu0) * pow(f, alpha);
+    return (isfinite(mu) && mu > 0.0) ? mu : mu0;
+}
+
+static void update_mobilities(pvk_model* m, const double* nbuf,
+                              const double* pbuf) {
+    if (!m->conmob) return;
+    for (int i = 0; i < m->n; i++) {
+        if (!m->conmob_node[i]) continue;
+        double N = fmax(fabs(nbuf[i]), fabs(pbuf[i]));
+        m->mun[i] = conmob_mu(m->mun0[i], N,
+                              m->nref_n, m->alpha_n, m->mu_max_n);
+        m->mup[i] = conmob_mu(m->mup0[i], N,
+                              m->nref_p, m->alpha_p, m->mu_max_p);
+    }
+}
+
 static int solve_newton(pvk_model* m, double* u,
                         const pvk_solver_opts* opts, pvk_solve_info* out) {
     const int n = m->n;
@@ -1233,6 +1299,10 @@ static int solve_newton(pvk_model* m, double* u,
     if (alpha0 > 1.0) alpha0 = 1.0;
 
     double rn = residual(m, u, r, nbuf, pbuf, rnet, NULL, NULL);
+    if (m->conmob) {
+        update_mobilities(m, nbuf, pbuf);
+        rn = residual(m, u, r, nbuf, pbuf, rnet, NULL, NULL);
+    }
     int converged = 0;
     int iters = 0;
     int status = PVK_OK;
@@ -1272,6 +1342,12 @@ static int solve_newton(pvk_model* m, double* u,
             double den = m->taup[i] * (nbuf[i] + ni) + m->taun[i] * (pbuf[i] + ni);
             rnet[i] = (den > 0.0 && isfinite(den) ? dnp / den : 0.0) + rad;
             if (!isfinite(rnet[i])) rnet[i] = 0.0;
+        }
+
+        if (m->conmob) {
+            update_mobilities(m, nbuf, pbuf);
+            rn = residual(m, u, r, nbuf, pbuf, rnet, NULL, NULL);
+            if (rn < tol) { converged = 1; break; }
         }
 
         memset(band, 0, sizeof(double) * PVK_BW_W * (size_t)nn);
