@@ -39,6 +39,10 @@ struct pvk2d_ctx {
 
     double *eps, *chi, *Eg, *Nc, *Nv, *ni, *u_off;
     double *mun, *mup, *taun, *taup, *brad, *Nd, *Na;
+    double *mun0, *mup0;
+    unsigned char *conmob_mask;
+    int conmob;
+    double nref_n, nref_p, alpha_n, alpha_p, mu_max_n, mu_max_p;
     double *psi_neu, *yn_pin, *zp_pin;
     double *p0s, *n0s;
     double top_srv;
@@ -117,6 +121,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->x); F(c->y); F(c->dxw); F(c->dyw); F(c->vol);
     F(c->eps); F(c->chi); F(c->Eg); F(c->Nc); F(c->Nv); F(c->ni); F(c->u_off);
     F(c->mun); F(c->mup); F(c->taun); F(c->taup); F(c->brad); F(c->Nd); F(c->Na);
+    F(c->mun0); F(c->mup0); F(c->conmob_mask);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -259,6 +264,15 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
         pvk2d_copy_b(c, &c->gen, m->gen, N))
         return PVK_EMEM;
 
+    c->mun0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->mup0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->conmob_mask = (unsigned char*)pvk2d_alloc((size_t)N);
+    if (!c->mun0 || !c->mup0 || !c->conmob_mask) return PVK_EMEM;
+    memcpy(c->mun0, c->mun, sizeof(double) * (size_t)N);
+    memcpy(c->mup0, c->mup, sizeof(double) * (size_t)N);
+    memset(c->conmob_mask, 0, (size_t)N);
+    c->conmob = 0;
+
     /* 深度控制体高度 */
     c->dyw = (double*)pvk2d_alloc(sizeof(double) * (size_t)ny);
     if (!c->dyw) return PVK_EMEM;
@@ -345,6 +359,27 @@ int pvk2d_set_generation(pvk2d_ctx* c, const double* G) {
     if (!c || !c->G) return PVK_EINVAL;
     if (!G) { memset(c->G, 0, sizeof(double) * (size_t)c->N); return PVK_OK; }
     memcpy(c->G, G, sizeof(double) * (size_t)c->N);
+    return PVK_OK;
+}
+
+int pvk2d_set_conmob(pvk2d_ctx* c, const unsigned char* mask,
+                     double nref_n_cm3, double nref_p_cm3,
+                     double alpha_n, double alpha_p,
+                     double mu_max_n_cm2Vs, double mu_max_p_cm2Vs) {
+    if (!c || !c->conmob_mask) return PVK_EINVAL;
+    if (!mask) {
+        c->conmob = 0;
+        memset(c->conmob_mask, 0, (size_t)c->N);
+        return PVK_OK;
+    }
+    memcpy(c->conmob_mask, mask, (size_t)c->N);
+    c->conmob = 1;
+    c->nref_n = nref_n_cm3 > 0 ? nref_n_cm3 : 3e17;
+    c->nref_p = nref_p_cm3 > 0 ? nref_p_cm3 : 3e17;
+    c->alpha_n = alpha_n > 0 ? alpha_n : 1.0;
+    c->alpha_p = alpha_p > 0 ? alpha_p : 1.0;
+    c->mu_max_n = mu_max_n_cm2Vs > 0 ? mu_max_n_cm2Vs : 50.0;
+    c->mu_max_p = mu_max_p_cm2Vs > 0 ? mu_max_p_cm2Vs : 50.0;
     return PVK_OK;
 }
 
@@ -1005,6 +1040,34 @@ static double residual_max_scaled(pvk2d_ctx* c, const double* R) {
     return m;
 }
 
+static double pvk2d_conmob_mu(double mu0, double N, double nref,
+                              double alpha, double mu_max) {
+    if (!(mu0 > 0.0)) return mu0;
+    if (!isfinite(N) || N < 0.0) N = 0.0;
+    if (N > 1e25) N = 1e25;
+    if (!(nref > 0.0)) nref = 3e17;
+    if (!(alpha > 0.0)) alpha = 1.0;
+    if (!(mu_max > mu0)) mu_max = mu0;
+    double f = N / (N + nref);
+    double mu = mu0 + (mu_max - mu0) * pow(f, alpha);
+    return (isfinite(mu) && mu > 0.0) ? mu : mu0;
+}
+
+static void pvk2d_update_mobilities(pvk2d_ctx* c,
+                                    const double* Yn, const double* Zp) {
+    if (!c->conmob) return;
+    for (int i = 0; i < c->N; ++i) {
+        if (!c->conmob_mask[i]) continue;
+        double n = c->ni[i] * Yn[i];
+        double p = c->ni[i] * Zp[i];
+        double N = fmax(fabs(n), fabs(p));
+        c->mun[i] = pvk2d_conmob_mu(c->mun0[i], N,
+                                    c->nref_n, c->alpha_n, c->mu_max_n);
+        c->mup[i] = pvk2d_conmob_mu(c->mup0[i], N,
+                                    c->nref_p, c->alpha_p, c->mu_max_p);
+    }
+}
+
 static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
                         double* psi, double* Yn, double* Zp,
                         int maxit, double tol, double* res_out, int* it_out) {
@@ -1015,6 +1078,7 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
     for (it = 0; it < maxit; ++it) {
         double base, lam, upd, upd_full, rt = INFINITY;
         int got = 0, ls;
+        if (c->conmob) pvk2d_update_mobilities(c, Yn, Zp);
         pvk2d_assemble(c, V, G, psi, Yn, Zp, c->rhs, 1);
         pvk2d_scale_cols(c, Yn, Zp);
         if (getenv("PVK2D_DEBUG") && it == 0 && V == 0.0 && c->ny > 25) {
