@@ -93,11 +93,14 @@ typedef struct {
     double* mup0;
     unsigned char* conmob_node;
     int     conmob;
+    int     auger;      /* Auger 全局开关（逐节点系数 augn/augp） */
     double  nref_n, nref_p, alpha_n, alpha_p;
     double  mu_max_n, mu_max_p;
     double* taun;
     double* taup;
     double* brad;       /* 辐射复合系数 B，cm³/s（0=关闭；R_rad=B(np-ni²)） */
+    double* augn;       /* Auger 电子系数 cm⁶/s（0=关闭） */
+    double* augp;       /* Auger 空穴系数 cm⁶/s（0=关闭） */
     double* Nd;
     double* Na;
     double* G;          /* cm⁻³ s⁻¹ */
@@ -237,6 +240,31 @@ static double cont_scale(double jSelfR, double jSelfL,
 /* ─────────────────────────────────────────────────────────────────────
  * 残差 —— 返回按“最大项”归一化的相对残差 ∞-范数
  * ───────────────────────────────────────────────────────────────────── */
+/* 复合率 R（正=复合）：SRH + 辐射 + 可选 Auger。
+ * residual / 数值 Jacobian / 输出 R_NET 必须共用这一个公式，否则
+ * 扰动节点的 rnet 与 residual 不一致，Auger 开启后 Newton 会发散。 */
+static double recomb_rate(const pvk_model* m, int i, double n, double p) {
+    double ni = m->ni[i];
+    double np = n * p;
+    if (!isfinite(np)) np = 1e300;
+    double dnp = np - ni * ni;
+    double rad = m->brad[i] * dnp;
+    if (!isfinite(rad)) rad = 0.0;
+    double den = m->taup[i] * (n + ni) + m->taun[i] * (p + ni);
+    double rbase;
+    if (den > 0.0 && isfinite(den)) {
+        rbase = dnp / den + rad;
+    } else {
+        rbase = rad;
+    }
+    if (m->auger) {
+        double aug = (m->augn[i] * n + m->augp[i] * p) * dnp;
+        if (!isfinite(aug)) aug = 0.0;
+        rbase += aug;
+    }
+    return rbase;
+}
+
 static double residual(const pvk_model* m, const double* u, double* r,
                        double* nbuf, double* pbuf, double* rnet,
                        double* rel_out, double* hidden_out) {
@@ -248,20 +276,9 @@ static double residual(const pvk_model* m, const double* u, double* r,
         if (!isfinite(pbuf[i])) pbuf[i] = 1e300;
     }
 
-    /* SRH 净复合 R（正=复合），叠加辐射复合 B(np-ni²)（B=0 时逐位不变） */
+    /* SRH 净复合 R（正=复合），叠加辐射复合与可选 Auger（关闭时逐位不变） */
     for (int i = 0; i < n; i++) {
-        double ni = m->ni[i];
-        double np = nbuf[i] * pbuf[i];
-        if (!isfinite(np)) np = 1e300;
-        double dnp = np - ni * ni;
-        double rad = m->brad[i] * dnp;
-        if (!isfinite(rad)) rad = 0.0;
-        double den = m->taup[i] * (nbuf[i] + ni) + m->taun[i] * (pbuf[i] + ni);
-        if (den > 0.0 && isfinite(den)) {
-            rnet[i] = dnp / den + rad;
-        } else {
-            rnet[i] = rad;
-        }
+        rnet[i] = recomb_rate(m, i, nbuf[i], pbuf[i]);
         if (!isfinite(rnet[i])) rnet[i] = 0.0;
     }
 
@@ -860,6 +877,7 @@ static void model_free(pvk_model* m) {
     pvk__free(m->mun0); pvk__free(m->mup0);
     pvk__free(m->conmob_node);
     pvk__free(m->taun); pvk__free(m->taup); pvk__free(m->brad);
+    pvk__free(m->augn); pvk__free(m->augp);
     pvk__free(m->Nd);   pvk__free(m->Na);
     pvk__free(m->G);    pvk__free(m->ni);
     pvk__free(m->chis); pvk__free(m->egs);
@@ -995,6 +1013,9 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->taun = (double*)pvk__malloc(dn);
     m->taup = (double*)pvk__malloc(dn);
     m->brad = (double*)pvk__malloc(dn);
+    m->augn = (double*)pvk__malloc(dn);
+    m->augp = (double*)pvk__malloc(dn);
+    m->auger = dev->auger ? 1 : 0;
     m->Nd   = (double*)pvk__malloc(dn);
     m->Na   = (double*)pvk__malloc(dn);
     m->G    = (double*)pvk__malloc(dn);
@@ -1007,7 +1028,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->cpl_maj = (unsigned char*)pvk__malloc(sizeof(unsigned char) * (size_t)n);
     if (!m->eps || !m->chi || !m->Eg || !m->Nc || !m->Nv || !m->mun ||
         !m->mup || !m->mun0 || !m->mup0 || !m->conmob_node ||
-        !m->taun || !m->taup || !m->brad || !m->Nd || !m->Na || !m->G ||
+        !m->taun || !m->taup || !m->brad || !m->augn || !m->augp ||
+        !m->Nd || !m->Na || !m->G ||
         !m->ni || !m->chis || !m->egs || !m->hc || !m->bc || !m->cpl ||
         !m->cpl_maj) {
         model_free(m);
@@ -1061,6 +1083,10 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->taun[i] = L->taun_s > 0 ? L->taun_s : 1e-12;
         m->taup[i] = L->taup_s > 0 ? L->taup_s : 1e-12;
         m->brad[i] = L->b_rad_cm3_s > 0 ? L->b_rad_cm3_s : 0.0;
+        m->augn[i] = (L->augn_cm6_s > 0.0 && isfinite(L->augn_cm6_s))
+                     ? L->augn_cm6_s : 0.0;
+        m->augp[i] = (L->augp_cm6_s > 0.0 && isfinite(L->augp_cm6_s))
+                     ? L->augp_cm6_s : 0.0;
         m->Nd[i]   = homo * L->Nd_cm3;
         m->Na[i]   = homo * L->Na_cm3;
         m->ni[i]   = sqrt(m->Nc[i] * m->Nv[i]) * exp(-eg_i / (2.0 * Vt));
@@ -1333,14 +1359,7 @@ static int solve_newton(pvk_model* m, double* u,
             node_dens(m, i, u, &nbuf[i], &pbuf[i]);
             if (!isfinite(nbuf[i])) nbuf[i] = 1e300;
             if (!isfinite(pbuf[i])) pbuf[i] = 1e300;
-            double ni = m->ni[i];
-            double np = nbuf[i] * pbuf[i];
-            if (!isfinite(np)) np = 1e300;
-            double dnp = np - ni * ni;
-            double rad = m->brad[i] * dnp;
-            if (!isfinite(rad)) rad = 0.0;
-            double den = m->taup[i] * (nbuf[i] + ni) + m->taun[i] * (pbuf[i] + ni);
-            rnet[i] = (den > 0.0 && isfinite(den) ? dnp / den : 0.0) + rad;
+            rnet[i] = recomb_rate(m, i, nbuf[i], pbuf[i]);
             if (!isfinite(rnet[i])) rnet[i] = 0.0;
         }
 
@@ -1363,15 +1382,7 @@ static int solve_newton(pvk_model* m, double* u,
                 if (!isfinite(nbuf[jn])) nbuf[jn] = 1e300;
                 if (!isfinite(pbuf[jn])) pbuf[jn] = 1e300;
                 {
-                    double ni = m->ni[jn];
-                    double np = nbuf[jn] * pbuf[jn];
-                    if (!isfinite(np)) np = 1e300;
-                    double dnp = np - ni * ni;
-                    double rad = m->brad[jn] * dnp;
-                    if (!isfinite(rad)) rad = 0.0;
-                    double den = m->taup[jn] * (nbuf[jn] + ni)
-                               + m->taun[jn] * (pbuf[jn] + ni);
-                    rnet[jn] = (den > 0.0 && isfinite(den) ? dnp / den : 0.0) + rad;
+                    rnet[jn] = recomb_rate(m, jn, nbuf[jn], pbuf[jn]);
                     if (!isfinite(rnet[jn])) rnet[jn] = 0.0;
                 }
 
@@ -2178,11 +2189,7 @@ static void fill_fields(pvk_ctx* ctx, pvk_model* m, const double* u,
         if (vb)   vb[i]   = -psi_i - m->chi[i] - m->Eg[i];
         if (xf)   xf[i]   = m->x[i] * 1e7;   /* nm */
         if (rnet) {
-            double ni = m->ni[i];
-            double np = nbuf[i] * pbuf[i];
-            double dnp = np - ni * ni;
-            double den = m->taup[i] * (nbuf[i] + ni) + m->taun[i] * (pbuf[i] + ni);
-            rnet[i] = (den > 0 ? dnp / den : 0.0) + m->brad[i] * dnp - m->G[i];
+            rnet[i] = recomb_rate(m, i, nbuf[i], pbuf[i]) - m->G[i];
         }
     }
 
@@ -2357,7 +2364,9 @@ static int same_optics_inputs(const pvk_ctx* ctx, const pvk_device* dev,
             a->taun_s != b->taun_s || a->taup_s != b->taup_s ||
             a->Nd_cm3 != b->Nd_cm3 || a->Na_cm3 != b->Na_cm3 ||
             a->is_contact != b->is_contact || a->is_gen != b->is_gen ||
-            a->b_rad_cm3_s != b->b_rad_cm3_s) return 0;
+            a->b_rad_cm3_s != b->b_rad_cm3_s ||
+            a->augn_cm6_s != b->augn_cm6_s ||
+            a->augp_cm6_s != b->augp_cm6_s) return 0;
         /* material 决定 n,k 查表 */
         if ((a->material == NULL) != (b->material == NULL)) return 0;
         if (a->material && strcmp(a->material, b->material) != 0) return 0;

@@ -69,6 +69,10 @@ typedef struct {
      * >0 时边界少子改为 J_in = S·(p_s - p0) 的 Robin 条件（Atlas surf.recomb
      * 口径），用于对齐「无 BSF 的裸同质结」这类对表面复合极敏感的器件。 */
     double srv_cm_s;
+    /* Auger 复合系数 cm^6/s：R_aug = (augn·n + augp·p)·(np - ni²)。
+     * 0=关闭；只对材料卡显式给出的层生效。 */
+    double augn_cm6_s;
+    double augp_cm6_s;
 } pvk_layer;
 
 /* ------------------------------------------------------------ */
@@ -88,6 +92,8 @@ typedef struct {
     double alpha_p;
     double mu_max_n_cm2Vs;
     double mu_max_p_cm2Vs;
+    /* Auger：全局开关（默认关；逐层系数见 pvk_layer）。 */
+    int    auger;
 } pvk_device;
 
 /* ------------------------------------------------------------ */
