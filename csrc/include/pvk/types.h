@@ -73,6 +73,12 @@ typedef struct {
      * 0=关闭；只对材料卡显式给出的层生效。 */
     double augn_cm6_s;
     double augp_cm6_s;
+    /* 缺陷 DOS 表：log10(T) 双线性插值（T=R/(np-ni^2)）。
+     * ngrid>=2 且三个指针非空时启用；NULL=关闭（默认）。 */
+    int    defect_ngrid;
+    const double* defect_log_n;
+    const double* defect_log_p;
+    const double* defect_log_t;
 } pvk_layer;
 
 /* ------------------------------------------------------------ */

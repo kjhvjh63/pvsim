@@ -70,6 +70,14 @@
 #define PVK_EPS0    8.8541878128e-14   /* F/cm */
 #define PVK_KB_EV   8.617333262e-5     /* eV/K */
 
+/* 缺陷 DOS 表（逐 layer；log10 网格 + log10 T） */
+typedef struct {
+    int ngrid;
+    double* log_n;
+    double* log_p;
+    double* log_t;
+} pvk_dos_table;
+
 /* 单个求解点的模型参数（按节点展开） */
 typedef struct {
     int     n;
@@ -143,6 +151,8 @@ typedef struct {
     /* 两端接触的有限表面复合速度 cm/s（0=无限，保持旧行为）。取该端
      * 边界节点所在层的 srv_cm_s。 */
     double  srv[2];
+    int n_layers;              /* 层数（dos 数组长度） */
+    pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
 
 /* ─────────────────────────────────────────────────────────────────────
@@ -243,6 +253,46 @@ static double cont_scale(double jSelfR, double jSelfL,
 /* 复合率 R（正=复合）：SRH + 辐射 + 可选 Auger。
  * residual / 数值 Jacobian / 输出 R_NET 必须共用这一个公式，否则
  * 扰动节点的 rnet 与 residual 不一致，Auger 开启后 Newton 会发散。 */
+/* DOS 总复合 T=log10 表插值（T=(defect+R_srh+R_rad)/(np−ni²)）。 */
+static double dos_total_rate(const pvk_model* m, int i, double n, double p) {
+    int li = m->node_layer ? m->node_layer[i] : -1;
+    if (!m->dos || li < 0 || li >= m->n_layers) return 0.0;
+    const pvk_dos_table* t = &m->dos[li];
+    if (t->ngrid < 2 || !t->log_n || !t->log_p || !t->log_t) return 0.0;
+    { static int dbg[64]; if (li < 64 && !dbg[li]) {
+        dbg[li] = 1;
+        fprintf(stderr,
+                "[dos] li=%d ng=%d ln=%p lp=%p lt=%p n=%.3e p=%.3e\n",
+                li, t->ngrid, (void*)t->log_n, (void*)t->log_p,
+                (void*)t->log_t, n, p);
+      } }
+    double ln = log10(fmax(n, 1e-300));
+    double lp = log10(fmax(p, 1e-300));
+    if (ln < t->log_n[0]) ln = t->log_n[0];
+    if (ln > t->log_n[t->ngrid - 1]) ln = t->log_n[t->ngrid - 1];
+    if (lp < t->log_p[0]) lp = t->log_p[0];
+    if (lp > t->log_p[t->ngrid - 1]) lp = t->log_p[t->ngrid - 1];
+    int i0 = 0, i1 = t->ngrid - 1;
+    while (i1 - i0 > 1) {
+        int im = (i0 + i1) / 2;
+        if (t->log_n[im] <= ln) i0 = im; else i1 = im;
+    }
+    int j0 = 0, j1 = t->ngrid - 1;
+    while (j1 - j0 > 1) {
+        int jm = (j0 + j1) / 2;
+        if (t->log_p[jm] <= lp) j0 = jm; else j1 = jm;
+    }
+    double tx = (ln - t->log_n[i0]) / (t->log_n[i1] - t->log_n[i0]);
+    double ty = (lp - t->log_p[j0]) / (t->log_p[j1] - t->log_p[j0]);
+    double z = ((1-tx)*(1-ty)*t->log_t[i0*t->ngrid+j0]
+                + tx*(1-ty)*t->log_t[i1*t->ngrid+j0]
+                + (1-tx)*ty*t->log_t[i0*t->ngrid+j1]
+                + tx*ty*t->log_t[i1*t->ngrid+j1]);
+    if (!isfinite(z) || z < -300.0) return 0.0;
+    if (z > 300.0) z = 300.0;
+    return pow(10.0, z);
+}
+
 static double recomb_rate(const pvk_model* m, int i, double n, double p) {
     double ni = m->ni[i];
     double np = n * p;
@@ -252,7 +302,12 @@ static double recomb_rate(const pvk_model* m, int i, double n, double p) {
     if (!isfinite(rad)) rad = 0.0;
     double den = m->taup[i] * (n + ni) + m->taun[i] * (p + ni);
     double rbase;
-    if (den > 0.0 && isfinite(den)) {
+    int li = m->node_layer ? m->node_layer[i] : -1;
+    int has_dos = (m->dos && li >= 0 && li < m->n_layers &&
+                   m->dos[li].ngrid >= 2);
+    if (has_dos) {
+        rbase = dnp * dos_total_rate(m, i, n, p);
+    } else if (den > 0.0 && isfinite(den)) {
         rbase = dnp / den + rad;
     } else {
         rbase = rad;
@@ -885,6 +940,14 @@ static void model_free(pvk_model* m) {
     pvk__free(m->bc);
     pvk__free(m->cpl);
     pvk__free(m->cpl_maj);
+    if (m->dos) {
+        for (int k = 0; k < m->n_layers; k++) {
+            pvk__free(m->dos[k].log_n);
+            pvk__free(m->dos[k].log_p);
+            pvk__free(m->dos[k].log_t);
+        }
+        pvk__free(m->dos);
+    }
     memset(m, 0, sizeof(*m));
 }
 
@@ -1038,6 +1101,37 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     memset(m->cpl, 0, sizeof(unsigned char) * (size_t)n);
     memset(m->cpl_maj, 0, sizeof(unsigned char) * (size_t)n);
     m->cpl_frozen = 0;
+
+    /* DOS 表：逐层深拷贝（Python 侧生命周期不依赖）。 */
+    m->n_layers = dev->n_layers > 0 ? dev->n_layers : 0;
+    if (m->n_layers > 0) {
+        m->dos = (pvk_dos_table*)pvk__malloc(
+            sizeof(pvk_dos_table) * (size_t)m->n_layers);
+        if (!m->dos) { model_free(m); return PVK_EMEM; }
+        memset(m->dos, 0, sizeof(pvk_dos_table) * (size_t)m->n_layers);
+        for (int k = 0; k < m->n_layers; k++) {
+            const pvk_layer* L = &dev->layers[k];
+            int ng = L->defect_ngrid;
+            if (ng < 2 || !L->defect_log_n || !L->defect_log_p ||
+                !L->defect_log_t)
+                continue;
+            m->dos[k].ngrid = ng;
+            m->dos[k].log_n = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
+            m->dos[k].log_p = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
+            m->dos[k].log_t = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
+            if (!m->dos[k].log_n || !m->dos[k].log_p ||
+                !m->dos[k].log_t) {
+                model_free(m);
+                return PVK_EMEM;
+            }
+            memcpy(m->dos[k].log_n, L->defect_log_n,
+                   sizeof(double) * (size_t)ng);
+            memcpy(m->dos[k].log_p, L->defect_log_p,
+                   sizeof(double) * (size_t)ng);
+            memcpy(m->dos[k].log_t, L->defect_log_t,
+                   sizeof(double) * (size_t)ng);
+        }
+    }
 
     const double* gopt = ctx->state.fields[PVK_FIELD_G_OPT];
     m->srv[0] = 0.0;
