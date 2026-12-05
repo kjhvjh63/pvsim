@@ -28,6 +28,11 @@ typedef struct {
     double Bpd, Bmd, Bpq, Bmq;
 } pvk2d_edge;
 
+typedef struct {
+    int ngrid;
+    double *log_n, *log_p, *log_t;
+} pvk2d_dos_owned;
+
 struct pvk2d_ctx {
     char err[512];
 
@@ -48,6 +53,9 @@ struct pvk2d_ctx {
     double top_srv;
     int contact_model;
     double top_srv_xref, top_srv_exp;
+    int n_dos;
+    pvk2d_dos_owned* dos;
+    int* dos_idx;
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
@@ -130,6 +138,14 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->G); F(c->psi); F(c->Yn); F(c->Zp);
     F(c->psi_bak); F(c->Yn_bak); F(c->Zp_bak);
     F(c->ye); F(c->xe);
+    if (c->dos) {
+        for (int k = 0; k < c->n_dos; k++) {
+            F(c->dos[k].log_n); F(c->dos[k].log_p); F(c->dos[k].log_t);
+        }
+        F(c->dos);
+    }
+    c->n_dos = 0;
+    F(c->dos_idx);
     F(c->rowptr); F(c->col); F(c->val);
     F(c->srow); F(c->lu); F(c->diagpos); F(c->rhs); F(c->du); F(c->du2);
     F(c->w1); F(c->w2); F(c->w3); F(c->w4); F(c->w5); F(c->w6);
@@ -269,6 +285,34 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
         pvk2d_copy_b(c, &c->gen, m->gen, N))
         return PVK_EMEM;
 
+    c->n_dos = m->n_dos > 0 ? m->n_dos : 0;
+    if (c->n_dos > 0 && m->dos_idx) {
+        c->dos_idx = (int*)pvk2d_alloc(sizeof(int) * (size_t)N);
+        if (!c->dos_idx) return PVK_EMEM;
+        memcpy(c->dos_idx, m->dos_idx, sizeof(int) * (size_t)N);
+    }
+    if (c->n_dos > 0 && m->dos_tables) {
+        c->dos = (pvk2d_dos_owned*)pvk2d_alloc(
+            sizeof(pvk2d_dos_owned) * (size_t)c->n_dos);
+        if (!c->dos) return PVK_EMEM;
+        memset(c->dos, 0, sizeof(pvk2d_dos_owned) * (size_t)c->n_dos);
+        for (int k = 0; k < c->n_dos; k++) {
+            const pvk2d_dos_table* t = &m->dos_tables[k];
+            int ng = t->ngrid;
+            if (ng < 2 || !t->log_n || !t->log_p || !t->log_t) continue;
+            c->dos[k].ngrid = ng;
+            c->dos[k].log_n = (double*)pvk2d_alloc(sizeof(double) * (size_t)ng);
+            c->dos[k].log_p = (double*)pvk2d_alloc(sizeof(double) * (size_t)ng);
+            c->dos[k].log_t = (double*)pvk2d_alloc(
+                sizeof(double) * (size_t)ng * (size_t)ng);
+            if (!c->dos[k].log_n || !c->dos[k].log_p || !c->dos[k].log_t)
+                return PVK_EMEM;
+            memcpy(c->dos[k].log_n, t->log_n, sizeof(double) * (size_t)ng);
+            memcpy(c->dos[k].log_p, t->log_p, sizeof(double) * (size_t)ng);
+            memcpy(c->dos[k].log_t, t->log_t,
+                   sizeof(double) * (size_t)ng * (size_t)ng);
+        }
+    }
     c->mun0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->mup0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->conmob_mask = (unsigned char*)pvk2d_alloc((size_t)N);
@@ -443,6 +487,38 @@ static int row_is_cons(const pvk2d_ctx* c, int blk, int i) {
     return (c->pin_zp && c->pin_zp[i]) || (c->slave_p && c->slave_p[i]);
 }
 
+static double pvk2d_dos_T(const pvk2d_ctx* c, int i, double n, double p) {
+    int di = c->dos_idx ? c->dos_idx[i] : -1;
+    if (!c->dos || di < 0 || di >= c->n_dos) return 0.0;
+    const pvk2d_dos_owned* t = &c->dos[di];
+    if (t->ngrid < 2 || !t->log_n || !t->log_p || !t->log_t) return 0.0;
+    double ln = log10(fmax(n, 1e-300));
+    double lp = log10(fmax(p, 1e-300));
+    if (ln < t->log_n[0]) ln = t->log_n[0];
+    if (ln > t->log_n[t->ngrid - 1]) ln = t->log_n[t->ngrid - 1];
+    if (lp < t->log_p[0]) lp = t->log_p[0];
+    if (lp > t->log_p[t->ngrid - 1]) lp = t->log_p[t->ngrid - 1];
+    int i0 = 0, i1 = t->ngrid - 1;
+    while (i1 - i0 > 1) {
+        int im = (i0 + i1) / 2;
+        if (t->log_n[im] <= ln) i0 = im; else i1 = im;
+    }
+    int j0 = 0, j1 = t->ngrid - 1;
+    while (j1 - j0 > 1) {
+        int jm = (j0 + j1) / 2;
+        if (t->log_p[jm] <= lp) j0 = jm; else j1 = jm;
+    }
+    double tx = (ln - t->log_n[i0]) / (t->log_n[i1] - t->log_n[i0]);
+    double ty = (lp - t->log_p[j0]) / (t->log_p[j1] - t->log_p[j0]);
+    double z = ((1-tx)*(1-ty)*t->log_t[i0*t->ngrid+j0]
+                + tx*(1-ty)*t->log_t[i1*t->ngrid+j0]
+                + (1-tx)*ty*t->log_t[i0*t->ngrid+j1]
+                + tx*ty*t->log_t[i1*t->ngrid+j1]);
+    if (!isfinite(z) || z < -300.0) return 0.0;
+    if (z > 300.0) z = 300.0;
+    return pow(10.0, z);
+}
+
 /* 组装残差（R）与 Jacobian（with_jac 时）。列已按 S=Yn/Zp 缩放。 */
 static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                            const double* psi, const double* Yn,
@@ -463,9 +539,21 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         double Rr, sn, sp;
         double g = G ? G[i] : 0.0;
         if (D < 1e-300) D = 1e-300;
-        Rr = dnp / D + c->brad[i] * dnp;
-        sn = (p * D - dnp * c->taup[i]) / (D * D) + c->brad[i] * p;
-        sp = (n * D - dnp * c->taun[i]) / (D * D) + c->brad[i] * n;
+        int di = c->dos_idx ? c->dos_idx[i] : -1;
+        if (c->dos && di >= 0 && di < c->n_dos) {
+            double T = pvk2d_dos_T(c, i, n, p);
+            double hn = fmax(fabs(n) * 1e-3, 1e-30);
+            double hp = fmax(fabs(p) * 1e-3, 1e-30);
+            double Tn = (pvk2d_dos_T(c, i, n + hn, p) - T) / hn;
+            double Tp = (pvk2d_dos_T(c, i, n, p + hp) - T) / hp;
+            Rr = dnp * T;
+            sn = p * T + dnp * Tn;
+            sp = n * T + dnp * Tp;
+        } else {
+            Rr = dnp / D + c->brad[i] * dnp;
+            sn = (p * D - dnp * c->taup[i]) / (D * D) + c->brad[i] * p;
+            sp = (n * D - dnp * c->taun[i]) / (D * D) + c->brad[i] * n;
+        }
 
         if (!row_is_cons(c, 0, i)) {
             R[i] = -q * (ni * Z - ni * Y + (c->Nd[i] - c->Na[i])) * c->vol[i];

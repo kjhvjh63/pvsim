@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 3
+#define PVK2D_ABI_VERSION 4
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -43,6 +43,14 @@ enum pvk2d_field {
     PVK2D_PHIN = 3,
     PVK2D_PHIP = 4
 };
+
+/* 逐层缺陷 DOS 表（log10 网格 + log10 T）。 */
+typedef struct {
+    int    ngrid;
+    const double* log_n;
+    const double* log_p;
+    const double* log_t;
+} pvk2d_dos_table;
 
 /* 二维网格 + 逐节点参数（全部长度 nx*ny，除 x/y/dxw 外） */
 typedef struct {
@@ -94,6 +102,12 @@ typedef struct {
     int    contact_model;
     double top_srv_xref;
     double top_srv_exp;
+
+    /* P1-3 2D DOS：逐节点表索引（N，-1=无表）+ 表数组。
+     * 表 T=(defect+SRH+rad)/(np−ni²)，非空时替换该节点 SRH/rad。 */
+    int    n_dos;
+    const pvk2d_dos_table* dos_tables;
+    const int* dos_idx;
 } pvk2d_mesh;
 
 PVK_API int pvk2d_abi_version(void);
