@@ -259,13 +259,6 @@ static double dos_total_rate(const pvk_model* m, int i, double n, double p) {
     if (!m->dos || li < 0 || li >= m->n_layers) return 0.0;
     const pvk_dos_table* t = &m->dos[li];
     if (t->ngrid < 2 || !t->log_n || !t->log_p || !t->log_t) return 0.0;
-    { static int dbg[64]; if (li < 64 && !dbg[li]) {
-        dbg[li] = 1;
-        fprintf(stderr,
-                "[dos] li=%d ng=%d ln=%p lp=%p lt=%p n=%.3e p=%.3e\n",
-                li, t->ngrid, (void*)t->log_n, (void*)t->log_p,
-                (void*)t->log_t, n, p);
-      } }
     double ln = log10(fmax(n, 1e-300));
     double lp = log10(fmax(p, 1e-300));
     if (ln < t->log_n[0]) ln = t->log_n[0];
@@ -1118,7 +1111,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             m->dos[k].ngrid = ng;
             m->dos[k].log_n = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
             m->dos[k].log_p = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
-            m->dos[k].log_t = (double*)pvk__malloc(sizeof(double) * (size_t)ng);
+            m->dos[k].log_t = (double*)pvk__malloc(
+                sizeof(double) * (size_t)ng * (size_t)ng);
             if (!m->dos[k].log_n || !m->dos[k].log_p ||
                 !m->dos[k].log_t) {
                 model_free(m);
@@ -1129,7 +1123,7 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             memcpy(m->dos[k].log_p, L->defect_log_p,
                    sizeof(double) * (size_t)ng);
             memcpy(m->dos[k].log_t, L->defect_log_t,
-                   sizeof(double) * (size_t)ng);
+                   sizeof(double) * (size_t)ng * (size_t)ng);
         }
     }
 
