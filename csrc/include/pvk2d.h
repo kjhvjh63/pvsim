@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 2
+#define PVK2D_ABI_VERSION 3
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -88,6 +88,12 @@ typedef struct {
 
     int    iL, iR;               /* 电流统计用的内部层索引区间 [iL, iR) */
     double width_cm;             /* 器件横向总宽度 */
+
+    /* 顶接触少子复合模型：0=线性 Robin（默认），1=势垒限制。
+     * barrier: g=r/(1+r), r=(np/ni²/xref)^m；xref/m<=0 时退回 Robin。 */
+    int    contact_model;
+    double top_srv_xref;
+    double top_srv_exp;
 } pvk2d_mesh;
 
 PVK_API int pvk2d_abi_version(void);

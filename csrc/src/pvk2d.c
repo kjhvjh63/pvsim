@@ -46,6 +46,8 @@ struct pvk2d_ctx {
     double *psi_neu, *yn_pin, *zp_pin;
     double *p0s, *n0s;
     double top_srv;
+    int contact_model;
+    double top_srv_xref, top_srv_exp;
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
@@ -229,6 +231,9 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
     c->width = m->width_cm > 0 ? m->width_cm : 1.0;
     c->iL = m->iL; c->iR = m->iR;
     c->top_srv = m->top_srv;
+    c->contact_model = m->contact_model;
+    c->top_srv_xref = m->top_srv_xref;
+    c->top_srv_exp = m->top_srv_exp;
 
     if (pvk2d_copy_d(c, &c->x, m->x_cm, nx) ||
         pvk2d_copy_d(c, &c->y, m->y_cm, ny) ||
@@ -523,25 +528,47 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         }
     }
 
-    /* 顶面有限表面复合（Robin） */
+    /* 顶面有限表面复合（Robin / 势垒限制） */
     if (c->surf && c->p0s && c->top_srv > 0) {
         for (i = 0; i < N; ++i) {
+            double g = 1.0, dgzp = 0.0;
             if (!c->surf[i]) continue;
-            R[2 * N + i] += q * c->top_srv * (c->ni[i] * Zp[i] - c->p0s[i])
+            if (c->contact_model == 1 && c->top_srv_xref > 0 &&
+                c->top_srv_exp > 0) {
+                double x = Yn[i] * Zp[i];
+                if (x < 1e-300) x = 1e-300;
+                double r = pow(x / c->top_srv_xref, c->top_srv_exp);
+                g = r / (1.0 + r);
+                dgzp = c->top_srv_exp * g * (1.0 - g) / x * Yn[i];
+            }
+            R[2 * N + i] += q * c->top_srv * g
+                            * (c->ni[i] * Zp[i] - c->p0s[i])
                             * c->dxw[i % nx];
             if (with_jac)
                 jadd(c, 2 * N + i, 2 * N + i,
-                     q * c->top_srv * c->ni[i] * c->dxw[i % nx]);
+                     q * c->top_srv * c->dxw[i % nx]
+                     * (g * c->ni[i] + (c->ni[i] * Zp[i] - c->p0s[i]) * dgzp));
         }
     }
     if (c->surf_e && c->n0s && c->top_srv > 0) {
         for (i = 0; i < N; ++i) {
+            double g = 1.0, dgyn = 0.0;
             if (!c->surf_e[i]) continue;
-            R[N + i] -= q * c->top_srv * (c->ni[i] * Yn[i] - c->n0s[i])
+            if (c->contact_model == 1 && c->top_srv_xref > 0 &&
+                c->top_srv_exp > 0) {
+                double x = Yn[i] * Zp[i];
+                if (x < 1e-300) x = 1e-300;
+                double r = pow(x / c->top_srv_xref, c->top_srv_exp);
+                g = r / (1.0 + r);
+                dgyn = c->top_srv_exp * g * (1.0 - g) / x * Zp[i];
+            }
+            R[N + i] -= q * c->top_srv * g
+                        * (c->ni[i] * Yn[i] - c->n0s[i])
                         * c->dxw[i % nx];
             if (with_jac)
                 jadd(c, N + i, N + i,
-                     -q * c->top_srv * c->ni[i] * c->dxw[i % nx]);
+                     -q * c->top_srv * c->dxw[i % nx]
+                     * (g * c->ni[i] + (c->ni[i] * Yn[i] - c->n0s[i]) * dgyn));
         }
     }
 
