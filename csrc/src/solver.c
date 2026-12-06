@@ -3103,3 +3103,42 @@ PVK_API int pvk_sweep_dc(pvk_ctx* ctx,
     pvk__log(ctx, PVK_LOG_INFO, "pvk_sweep_dc: sweep complete");
     return PVK_OK;
 }
+
+/* 导出上一次 solve 的模型数组（供 Python 原型/诊断对齐）。 */
+PVK_API int pvk_export_model(pvk_ctx* ctx, int n_cap,
+                             double* x_cm, double* eps, double* chis,
+                             double* egs, double* Nc, double* Nv,
+                             double* ni, double* Nd, double* Na,
+                             double* hc, int* node_layer, double* u_ref) {
+    if (!ctx || !ctx->inputs_valid || !ctx->last_device.layers) {
+        return PVK_EAPI;
+    }
+    int n = ctx->mesh.n_node;
+    if (n < 3 || n_cap < n || !ctx->mesh.x || !x_cm || !eps || !chis ||
+        !egs || !Nc || !Nv || !ni || !Nd || !Na || !hc || !node_layer ||
+        !u_ref) {
+        return PVK_EINVAL;
+    }
+    pvk_model m;
+    memset(&m, 0, sizeof(m));
+    if (model_init(ctx, &ctx->last_device, &m, 0.0, 0, 1.0) != PVK_OK) {
+        model_free(&m);
+        return PVK_EAPI;
+    }
+    for (int i = 0; i < n; i++) {
+        x_cm[i] = ctx->mesh.x[i];
+        eps[i] = m.eps[i];
+        chis[i] = m.chis[i];
+        egs[i] = m.egs[i];
+        Nc[i] = m.Nc[i];
+        Nv[i] = m.Nv[i];
+        ni[i] = m.ni[i];
+        Nd[i] = m.Nd[i];
+        Na[i] = m.Na[i];
+        hc[i] = m.hc[i];
+        node_layer[i] = m.node_layer ? m.node_layer[i] : -1;
+    }
+    *u_ref = m.U_ref;
+    model_free(&m);
+    return PVK_OK;
+}

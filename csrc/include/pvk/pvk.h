@@ -87,6 +87,16 @@ void pvk_destroy(pvk_ctx* ctx);
  * PVK_OK. */
 int pvk_last_error(pvk_ctx* ctx, char* buf, int buflen);
 
+/* 导出上一次 solve 的逐节点模型数组（ABI 兼容新增；n_cap 必须
+ * ≥ pvk_node_count(ctx)，否则返回 PVK_EINVAL）。chis/egs 与 ψ/Vt
+ * 配套：n=Nc·exp(ψ/Vt+chis+φn)，p=Nv·exp(−(ψ/Vt+chis+egs+φp))；
+ * u_ref 为参考势（V）。 */
+PVK_API int pvk_export_model(pvk_ctx* ctx, int n_cap,
+                             double* x_cm, double* eps, double* chis,
+                             double* egs, double* Nc, double* Nv,
+                             double* ni, double* Nd, double* Na,
+                             double* hc, int* node_layer, double* u_ref);
+
 #ifdef __cplusplus
 }
 #endif

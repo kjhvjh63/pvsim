@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define CHECK(cond, msg) do { if (!(cond)) { \
     fprintf(stderr, "FAIL: %s\n", msg); return 1; } } while(0)
@@ -90,6 +91,39 @@ int main(void) {
     CHECK(rc == PVK_OK, "get PSI");
     printf("PSI[0]=%g, PSI[mid]=%g\n", psi[0], psi[n/2]);
     free(psi);
+
+    /* 模型数组导出（ABI 兼容新增） */
+    double *x_cm = (double*)calloc(n, sizeof(double));
+    double *m_eps = (double*)calloc(n, sizeof(double));
+    double *chis = (double*)calloc(n, sizeof(double));
+    double *egs = (double*)calloc(n, sizeof(double));
+    double *Nc = (double*)calloc(n, sizeof(double));
+    double *Nv = (double*)calloc(n, sizeof(double));
+    double *ni = (double*)calloc(n, sizeof(double));
+    double *Nd = (double*)calloc(n, sizeof(double));
+    double *Na = (double*)calloc(n, sizeof(double));
+    double *hc = (double*)calloc(n, sizeof(double));
+    int* node_layer = (int*)calloc(n, sizeof(int));
+    double u_ref = 0.0;
+    CHECK(x_cm && m_eps && chis && egs && Nc && Nv && ni && Nd && Na
+          && hc && node_layer, "calloc export");
+    rc = pvk_export_model(ctx, n - 1, x_cm, m_eps, chis, egs, Nc, Nv, ni,
+                          Nd, Na, hc, node_layer, &u_ref);
+    CHECK(rc != PVK_OK, "export_model must reject too-small n_cap");
+    rc = pvk_export_model(ctx, n, x_cm, m_eps, chis, egs, Nc, Nv, ni, Nd, Na,
+                          hc, node_layer, &u_ref);
+    CHECK(rc == PVK_OK, "export_model");
+    CHECK(x_cm[0] == 0.0 && x_cm[n-1] > 0.0, "export x");
+    CHECK(m_eps[0] > 0.0 && Nc[0] > 0.0 && Nv[0] > 0.0 && hc[0] > 0.0,
+          "export positive material params");
+    CHECK(isfinite(u_ref) && fabs(u_ref) < 1e3, "export u_ref");
+    for (int i = 0; i < n; i++) {
+        CHECK(node_layer[i] >= 0 && node_layer[i] < dev.n_layers,
+              "export node_layer range");
+    }
+    printf("export ok: u_ref=%g V, eps[0]=%g F/cm\n", u_ref, m_eps[0]);
+    free(x_cm); free(m_eps); free(chis); free(egs); free(Nc); free(Nv);
+    free(ni); free(Nd); free(Na); free(hc); free(node_layer);
 
     /* destroy */
     pvk_destroy(ctx);
