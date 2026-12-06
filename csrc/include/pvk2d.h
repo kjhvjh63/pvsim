@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 4
+#define PVK2D_ABI_VERSION 5
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -108,6 +108,12 @@ typedef struct {
     int    n_dos;
     const pvk2d_dos_table* dos_tables;
     const int* dos_idx;
+
+    /* 2D Auger（ABI 5）：R=(augn·n+augp·p)(np−ni²)，系数 cm⁶/s。
+     * auger=0 或 augn/augp=NULL 时关闭（默认，逐位不变）。 */
+    int    auger;
+    const double* augn;
+    const double* augp;
 } pvk2d_mesh;
 
 PVK_API int pvk2d_abi_version(void);

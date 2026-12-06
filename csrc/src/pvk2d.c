@@ -56,6 +56,8 @@ struct pvk2d_ctx {
     int n_dos;
     pvk2d_dos_owned* dos;
     int* dos_idx;
+    double *augn, *augp;       /* ABI 5：逐节点 Auger 系数 cm^6/s */
+    int auger;                 /* 0=关闭（默认） */
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
@@ -132,6 +134,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->eps); F(c->chi); F(c->Eg); F(c->Nc); F(c->Nv); F(c->ni); F(c->u_off);
     F(c->mun); F(c->mup); F(c->taun); F(c->taup); F(c->brad); F(c->Nd); F(c->Na);
     F(c->mun0); F(c->mup0); F(c->conmob_mask);
+    F(c->augn); F(c->augp);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -282,8 +285,11 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
         pvk2d_copy_b(c, &c->slave_p, m->slave_p, N) ||
         pvk2d_copy_b(c, &c->surf, m->surf, N) ||
         pvk2d_copy_b(c, &c->surf_e, m->surf_e, N) ||
-        pvk2d_copy_b(c, &c->gen, m->gen, N))
+        pvk2d_copy_b(c, &c->gen, m->gen, N) ||
+        pvk2d_copy_d(c, &c->augn, m->augn, N) ||
+        pvk2d_copy_d(c, &c->augp, m->augp, N))
         return PVK_EMEM;
+    c->auger = (m->auger && c->augn && c->augp) ? 1 : 0;
 
     c->n_dos = m->n_dos > 0 ? m->n_dos : 0;
     if (c->n_dos > 0 && m->dos_idx) {
@@ -553,6 +559,14 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             Rr = dnp / D + c->brad[i] * dnp;
             sn = (p * D - dnp * c->taup[i]) / (D * D) + c->brad[i] * p;
             sp = (n * D - dnp * c->taun[i]) / (D * D) + c->brad[i] * n;
+        }
+        if (c->auger) {
+            /* R_aug=(Cn n + Cp p)(np−ni²)；
+             * ∂R/∂n=Cn dnp+(Cn n+Cp p)p，∂R/∂p=Cp dnp+(Cn n+Cp p)n */
+            double Aa = c->augn[i] * n + c->augp[i] * p;
+            Rr += Aa * dnp;
+            sn += c->augn[i] * dnp + Aa * p;
+            sp += c->augp[i] * dnp + Aa * n;
         }
 
         if (!row_is_cons(c, 0, i)) {
