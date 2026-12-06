@@ -62,6 +62,7 @@ struct pvk2d_ctx {
     pvk2d_trap* traps;
     int* trap_idx;
     int trap_charge;
+    double trap_scale;         /* 0..1，默认 1；continuation 用 */
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
@@ -589,6 +590,10 @@ static void pvk2d_trap_eval(const pvk2d_ctx* c, int i, double n, double p,
         double Q = Nt * FD;
         *Rout = (isfinite(R) && R > 0.0) ? R : 0.0;
         *Qout = isfinite(Q) ? Q : 0.0;
+    }
+    if (c->trap_scale != 1.0) {
+        *Rout *= c->trap_scale;
+        *Qout *= c->trap_scale;
     }
 }
 
@@ -1578,7 +1583,10 @@ int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
 
 pvk2d_ctx* pvk2d_create(void) {
     pvk2d_ctx* c = (pvk2d_ctx*)pvk2d_alloc(sizeof(pvk2d_ctx));
-    if (c) c->err[0] = '\0';
+    if (c) {
+        c->err[0] = '\0';
+        c->trap_scale = 1.0;
+    }
     return c;
 }
 
@@ -1596,6 +1604,12 @@ int pvk2d_last_error(pvk2d_ctx* c, char* buf, int buflen) {
     memcpy(buf, c->err, (size_t)n);
     buf[n] = '\0';
     return n + 1;
+}
+
+int pvk2d_set_trap_scale(pvk2d_ctx* c, double scale) {
+    if (!c) return PVK_EAPI;
+    c->trap_scale = clampd(scale, 0.0, 1.0);
+    return PVK_OK;
 }
 
 int pvk2d_equilibrium(pvk2d_ctx* c) {

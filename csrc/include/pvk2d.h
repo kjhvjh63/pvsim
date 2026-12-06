@@ -153,6 +153,10 @@ PVK_API int pvk2d_set_conmob(pvk2d_ctx* ctx, const unsigned char* mask,
                              double alpha_n, double alpha_p,
                              double mu_max_n_cm2Vs, double mu_max_p_cm2Vs);
 
+/* ABI 6 补充：trap 电荷/复合的全局缩放（0..1，默认 1）。
+ * 用于强 trap continuation：先解 trap-free 态，再逐步加到 1。 */
+PVK_API int pvk2d_set_trap_scale(pvk2d_ctx* ctx, double scale);
+
 /* 平衡初值（暗态 V=0）。solve 首次调用会自动执行。 */
 PVK_API int pvk2d_equilibrium(pvk2d_ctx* ctx);
 
