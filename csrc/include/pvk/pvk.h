@@ -21,7 +21,7 @@ extern "C" {
 /* ------------------------------------------------------------ */
 /* ABI contract.  Bump when any public struct or function sig
  * changes.  Internal-only (pvk_internal.h) changes DO NOT bump. */
-#define PVK_ABI_VERSION 5
+#define PVK_ABI_VERSION 6
 
 /* ------------------------------------------------------------ */
 /* PVK_API — DLL export/import decorator (Windows) or no-op (POSIX).

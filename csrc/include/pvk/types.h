@@ -79,6 +79,14 @@ typedef struct {
     const double* defect_log_n;
     const double* defect_log_p;
     const double* defect_log_t;
+    /* 单能级陷阱（ABI 6）：占据/电荷/复合与 2D 同式。Et 相对 Ev；
+     * trap_Nt_cm3<=0 或 trap_charge=0 时关闭。 */
+    int    trap_kind;          /* 0=acceptor, 1=donor */
+    double trap_Nt_cm3;
+    double trap_Et_eV;
+    double trap_sig_n_cm2;
+    double trap_sig_p_cm2;
+    double trap_degen;
 } pvk_layer;
 
 /* ------------------------------------------------------------ */
@@ -100,6 +108,8 @@ typedef struct {
     double mu_max_p_cm2Vs;
     /* Auger：全局开关（默认关；逐层系数见 pvk_layer）。 */
     int    auger;
+    /* 单能级陷阱电荷/复合全局开关（默认关；逐层参数见 pvk_layer）。 */
+    int    trap_charge;
 } pvk_device;
 
 /* ------------------------------------------------------------ */

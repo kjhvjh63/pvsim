@@ -109,6 +109,13 @@ typedef struct {
     double* brad;       /* 辐射复合系数 B，cm³/s（0=关闭；R_rad=B(np-ni²)） */
     double* augn;       /* Auger 电子系数 cm⁶/s（0=关闭） */
     double* augp;       /* Auger 空穴系数 cm⁶/s（0=关闭） */
+    int     trap_charge; /* ABI 6：单能级陷阱开关 */
+    double* trap_Nt;    /* cm^-3 */
+    double* trap_Et;    /* eV，相对 Ev */
+    double* trap_sn;
+    double* trap_sp;
+    double* trap_dg;
+    int*    trap_kind;  /* 0=acceptor, 1=donor */
     double* Nd;
     double* Na;
     double* G;          /* cm⁻³ s⁻¹ */
@@ -286,6 +293,53 @@ static double dos_total_rate(const pvk_model* m, int i, double n, double p) {
     return pow(10.0, z);
 }
 
+/* 单能级陷阱：R（cm^-3 s^-1）与 Q（cm^-3，已除 q）。
+ * 与 2D pvk2d_trap_eval 同式；Q 对 acceptor 为负、donor 为正。 */
+static void trap_eval(const pvk_model* m, int i, double n, double p,
+                      double* Rout, double* Qout) {
+    *Rout = 0.0;
+    *Qout = 0.0;
+    if (!m->trap_charge) return;
+    double Nt = m->trap_Nt[i];
+    double Eg = m->Eg[i], Nc = m->Nc[i], Nv = m->Nv[i], ni = m->ni[i];
+    double Vt = m->Vt;
+    if (!(Nt > 0.0) || !isfinite(Nt) || !(Eg > 0.0) ||
+        !(Nc > 0.0) || !(Nv > 0.0) || !(ni > 0.0) || !(Vt > 0.0))
+        return;
+    double Ei = 0.5 * Eg + 0.5 * Vt * log(Nv / Nc);
+    double Et = clampd(m->trap_Et[i], 1e-6, Eg - 1e-6);
+    double dg = (m->trap_dg[i] > 0.0 && isfinite(m->trap_dg[i]))
+                ? m->trap_dg[i] : 1.0;
+    double sn = (m->trap_sn[i] > 0.0 && isfinite(m->trap_sn[i]))
+                ? m->trap_sn[i] : 1e-15;
+    double sp = (m->trap_sp[i] > 0.0 && isfinite(m->trap_sp[i]))
+                ? m->trap_sp[i] : 1e-15;
+    const double vth = 1.0e7;
+    double e1 = exp(clampd((Et - Ei) / Vt, -700.0, 700.0));
+    double e2 = exp(clampd((Ei - Et) / Vt, -700.0, 700.0));
+    double enA = dg * vth * sn * ni * e1;
+    double epA = vth * sp * ni * e2 / dg;
+    double enD = vth * sn * ni * e1 / dg;
+    double epD = dg * vth * sp * ni * e2;
+    double cn = vth * sn * n;
+    double cp = vth * sp * p;
+    double denA = cn + cp + enA + epA;
+    double denD = cn + cp + enD + epD;
+    double FA = (denA > 1e-300) ? (cn + epA) / denA : 0.0;
+    double FD = (denD > 1e-300) ? (cp + enD) / denD : 0.0;
+    if (m->trap_kind[i] == 0) {
+        double R = Nt * (cn * (1.0 - FA) - enA * FA);
+        double Q = -Nt * FA;
+        *Rout = (isfinite(R) && R > 0.0) ? R : 0.0;
+        *Qout = isfinite(Q) ? Q : 0.0;
+    } else {
+        double R = Nt * (cn * FD - enD * (1.0 - FD));
+        double Q = Nt * FD;
+        *Rout = (isfinite(R) && R > 0.0) ? R : 0.0;
+        *Qout = isfinite(Q) ? Q : 0.0;
+    }
+}
+
 static double recomb_rate(const pvk_model* m, int i, double n, double p) {
     double ni = m->ni[i];
     double np = n * p;
@@ -309,6 +363,11 @@ static double recomb_rate(const pvk_model* m, int i, double n, double p) {
         double aug = (m->augn[i] * n + m->augp[i] * p) * dnp;
         if (!isfinite(aug)) aug = 0.0;
         rbase += aug;
+    }
+    if (m->trap_charge) {
+        double Rt, Qt;
+        trap_eval(m, i, n, p, &Rt, &Qt);
+        rbase += Rt;
     }
     return rbase;
 }
@@ -410,7 +469,12 @@ static double residual(const pvk_model* m, const double* u, double* r,
         double fluxR = m->eps[i+1] * (u[i+1] - u[i]) * m->Vt / hR;
         double fluxL = m->eps[i]   * (u[i]   - u[i-1]) * m->Vt / hL;
         double fterm = (fluxR - fluxL) / (PVK_Q_C * hc);
-        double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i];
+        double Qtrap = 0.0;
+        if (m->trap_charge) {
+            double Rt;
+            trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
+        }
+        double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap;
         r[i] = fterm + cterm;
         {
             double den = fabs(fterm);
@@ -662,7 +726,12 @@ static void residual_local(const pvk_model* m, const double* u, int i,
     double fluxR = m->eps[i+1] * (u[i+1] - u[i]) * m->Vt / hR;
     double fluxL = m->eps[i]   * (u[i]   - u[i-1]) * m->Vt / hL;
     double fterm = (fluxR - fluxL) / (PVK_Q_C * hc);
-    out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i]);
+    double Qtrap = 0.0;
+    if (m->trap_charge) {
+        double Rt;
+        trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
+    }
+    out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap);
 
     if (m->cpl[i]) {
         int e = m->cpl[i] - 1;
@@ -926,6 +995,9 @@ static void model_free(pvk_model* m) {
     pvk__free(m->conmob_node);
     pvk__free(m->taun); pvk__free(m->taup); pvk__free(m->brad);
     pvk__free(m->augn); pvk__free(m->augp);
+    pvk__free(m->trap_Nt); pvk__free(m->trap_Et);
+    pvk__free(m->trap_sn); pvk__free(m->trap_sp);
+    pvk__free(m->trap_dg); pvk__free(m->trap_kind);
     pvk__free(m->Nd);   pvk__free(m->Na);
     pvk__free(m->G);    pvk__free(m->ni);
     pvk__free(m->chis); pvk__free(m->egs);
@@ -1072,6 +1144,13 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->augn = (double*)pvk__malloc(dn);
     m->augp = (double*)pvk__malloc(dn);
     m->auger = dev->auger ? 1 : 0;
+    m->trap_charge = dev->trap_charge ? 1 : 0;
+    m->trap_Nt = (double*)pvk__malloc(dn);
+    m->trap_Et = (double*)pvk__malloc(dn);
+    m->trap_sn = (double*)pvk__malloc(dn);
+    m->trap_sp = (double*)pvk__malloc(dn);
+    m->trap_dg = (double*)pvk__malloc(dn);
+    m->trap_kind = (int*)pvk__malloc(sizeof(int) * (size_t)n);
     m->Nd   = (double*)pvk__malloc(dn);
     m->Na   = (double*)pvk__malloc(dn);
     m->G    = (double*)pvk__malloc(dn);
@@ -1085,6 +1164,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     if (!m->eps || !m->chi || !m->Eg || !m->Nc || !m->Nv || !m->mun ||
         !m->mup || !m->mun0 || !m->mup0 || !m->conmob_node ||
         !m->taun || !m->taup || !m->brad || !m->augn || !m->augp ||
+        !m->trap_Nt || !m->trap_Et || !m->trap_sn || !m->trap_sp ||
+        !m->trap_dg || !m->trap_kind ||
         !m->Nd || !m->Na || !m->G ||
         !m->ni || !m->chis || !m->egs || !m->hc || !m->bc || !m->cpl ||
         !m->cpl_maj) {
@@ -1175,6 +1256,15 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
                      ? L->augn_cm6_s : 0.0;
         m->augp[i] = (L->augp_cm6_s > 0.0 && isfinite(L->augp_cm6_s))
                      ? L->augp_cm6_s : 0.0;
+        m->trap_kind[i] = L->trap_kind;
+        m->trap_Nt[i] = (L->trap_Nt_cm3 > 0.0 && isfinite(L->trap_Nt_cm3))
+                        ? L->trap_Nt_cm3 : 0.0;
+        m->trap_Et[i] = L->trap_Et_eV;
+        m->trap_sn[i] = (L->trap_sig_n_cm2 > 0.0)
+                        ? L->trap_sig_n_cm2 : 1e-15;
+        m->trap_sp[i] = (L->trap_sig_p_cm2 > 0.0)
+                        ? L->trap_sig_p_cm2 : 1e-15;
+        m->trap_dg[i] = (L->trap_degen > 0.0) ? L->trap_degen : 1.0;
         m->Nd[i]   = homo * L->Nd_cm3;
         m->Na[i]   = homo * L->Na_cm3;
         m->ni[i]   = sqrt(m->Nc[i] * m->Nv[i]) * exp(-eg_i / (2.0 * Vt));
@@ -1701,7 +1791,12 @@ static double eq_residual(const pvk_model* m, const double* u, double* r,
         double fluxR = m->eps[i+1] * (u[i+1] - u[i]) * Vt / hR;
         double fluxL = m->eps[i]   * (u[i]   - u[i-1]) * Vt / hL;
         double ft = (fluxR - fluxL) / (PVK_Q_C * hc);
-        double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i];
+        double Qtrap = 0.0;
+        if (m->trap_charge) {
+            double Rt;
+            trap_eval(m, i, nb[i], pb[i], &Rt, &Qtrap);
+        }
+        double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
         r[i] = ft + ct;
         double a = r[i] / Cref;
         rsum2 += a * a;
@@ -1734,7 +1829,12 @@ static double eq_row(const pvk_model* m, const double* u, int i,
     double fluxR = m->eps[i+1] * (u[i+1] - u[i]) * Vt / hR;
     double fluxL = m->eps[i]   * (u[i]   - u[i-1]) * Vt / hL;
     double ft = (fluxR - fluxL) / (PVK_Q_C * hc);
-    double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i];
+    double Qtrap = 0.0;
+    if (m->trap_charge) {
+        double Rt;
+        trap_eval(m, i, nb[i], pb[i], &Rt, &Qtrap);
+    }
+    double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
     return ft + ct;
 }
 
@@ -1912,6 +2012,10 @@ static void equilibrium_guess(pvk_ctx* ctx, const pvk_device* dev,
         int ok = 0;
         for (int tries = 0; tries < 12; tries++) {
             if (model_init(ctx, dev, &lm, m->V_app, 0, t_try) != PVK_OK) break;
+            /* 平衡态带边 homotopy 先按无 trap 解：强 trap（如 n 侧
+             * Nt=1e19、Et 近 Ev）会让 Poisson 在 t=0 就线搜索失败。
+             * 陷阱在随后的完整 Newton 里用 trap homotopy 0→1 加上。 */
+            lm.trap_charge = 0;
             if (did) {
                 memcpy(u, usave, sizeof(double) * n);
             } else {
@@ -2603,6 +2707,53 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
                 if (getenv("PVK_DEBUG"))
                     fprintf(stderr, "[pvk] seed V=%.2f direct mode=%d conv=%d it=%d r=%.2e\n",
                             V_seed, md, rinfo.converged, rinfo.iterations, rinfo.residual);
+
+                /* 1b) trap charge homotopy：强陷阱直接解会把 Poisson 推入
+                 *     极端势垒。先解无 trap 态，再按 Nt×1e-3…1 逐步加回
+                 *     陷阱电荷/复合，每一步用上一步解暖启动。 */
+                if (!ok && m.trap_charge) {
+                    memcpy(u, ubak, sizeof(double) * 3 * n);
+                    double* tnt = (double*)pvk__malloc(sizeof(double) * n);
+                    if (tnt) {
+                        memcpy(tnt, m.trap_Nt, sizeof(double) * n);
+                        m.trap_charge = 0;
+                        memset(&rinfo, 0, sizeof(rinfo));
+                        rinfo.n = n;
+                        solve_newton(&m, u, &ctx->solver_opts, &rinfo);
+                        ok = rinfo.converged;
+                        if (!ok && rinfo.residual < 1e-3) ok = 1;
+                        if (ok) {
+                            m.trap_charge = 1;
+                            static const double trscale[] = {
+                                1e-8, 1e-7, 1e-6, 1e-5, 1e-4,
+                                1e-3, 1e-2, 0.03, 0.1, 0.3, 1.0};
+                            const int ntr = (int)(sizeof(trscale)
+                                                  / sizeof(trscale[0]));
+                            for (int k = 0; k < ntr; k++) {
+                                for (int i = 0; i < n; i++)
+                                    m.trap_Nt[i] = tnt[i] * trscale[k];
+                                memset(&rinfo, 0, sizeof(rinfo));
+                                rinfo.n = n;
+                                solve_newton(&m, u, &ctx->solver_opts,
+                                             &rinfo);
+                                ok = rinfo.converged;
+                                if (!ok && rinfo.residual < 1e-3) ok = 1;
+                                if (getenv("PVK_DEBUG"))
+                                    fprintf(stderr,
+                                            "[pvk] seed V=%.2f trap*%.0e mode=%d conv=%d it=%d r=%.2e\n",
+                                            V_seed, trscale[k], md,
+                                            rinfo.converged,
+                                            rinfo.iterations,
+                                            rinfo.residual);
+                                if (!ok) break;
+                            }
+                        }
+                        m.trap_charge = 1;
+                        memcpy(m.trap_Nt, tnt, sizeof(double) * n);
+                        pvk__free(tnt);
+                    }
+                    if (!ok) memcpy(u, ubak, sizeof(double) * 3 * n);
+                }
 
                 /* 2) τ homotopy：把 SRH 寿命放大 1e5 倍（复合几乎关闭），
                  *    少子可以从平衡态的 ni 直接堆到高注入水平，再按十进位
