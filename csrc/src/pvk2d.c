@@ -58,6 +58,10 @@ struct pvk2d_ctx {
     int* dos_idx;
     double *augn, *augp;       /* ABI 5：逐节点 Auger 系数 cm^6/s */
     int auger;                 /* 0=关闭（默认） */
+    int n_trap;                /* ABI 6：单能级陷阱 */
+    pvk2d_trap* traps;
+    int* trap_idx;
+    int trap_charge;
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
@@ -135,6 +139,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->mun); F(c->mup); F(c->taun); F(c->taup); F(c->brad); F(c->Nd); F(c->Na);
     F(c->mun0); F(c->mup0); F(c->conmob_mask);
     F(c->augn); F(c->augp);
+    F(c->traps); F(c->trap_idx);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -290,6 +295,21 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
         pvk2d_copy_d(c, &c->augp, m->augp, N))
         return PVK_EMEM;
     c->auger = (m->auger && c->augn && c->augp) ? 1 : 0;
+
+    c->n_trap = (m->n_trap > 0 && m->traps) ? m->n_trap : 0;
+    if (c->n_trap > 0) {
+        c->traps = (pvk2d_trap*)pvk2d_alloc(
+            sizeof(pvk2d_trap) * (size_t)c->n_trap);
+        if (!c->traps) return PVK_EMEM;
+        memcpy(c->traps, m->traps,
+               sizeof(pvk2d_trap) * (size_t)c->n_trap);
+        if (m->trap_idx) {
+            c->trap_idx = (int*)pvk2d_alloc(sizeof(int) * (size_t)N);
+            if (!c->trap_idx) return PVK_EMEM;
+            memcpy(c->trap_idx, m->trap_idx, sizeof(int) * (size_t)N);
+        }
+    }
+    c->trap_charge = (m->trap_charge && c->traps && c->trap_idx) ? 1 : 0;
 
     c->n_dos = m->n_dos > 0 ? m->n_dos : 0;
     if (c->n_dos > 0 && m->dos_idx) {
@@ -525,6 +545,53 @@ static double pvk2d_dos_T(const pvk2d_ctx* c, int i, double n, double p) {
     return pow(10.0, z);
 }
 
+/* 单能级陷阱：返回复合率 R（cm^-3 s^-1）与电荷密度 Q（cm^-3，已除 q）。
+ * Q 对 acceptor 为负（电子占据），对 donor 为正（空穴占据/空态）。
+ * 占据与发射率按 Atlas 式（atlas_users1.pdf §3，Eq. 3-65…3-70）。 */
+static void pvk2d_trap_eval(const pvk2d_ctx* c, int i, double n, double p,
+                            double* Rout, double* Qout) {
+    int ti = (c->trap_charge && c->trap_idx) ? c->trap_idx[i] : -1;
+    *Rout = 0.0;
+    *Qout = 0.0;
+    if (!c->traps || ti < 0 || ti >= c->n_trap) return;
+    const pvk2d_trap* t = &c->traps[ti];
+    double Nt = t->Nt;
+    double Eg = c->Eg[i], Nc = c->Nc[i], Nv = c->Nv[i], ni = c->ni[i];
+    double Vt = c->Vt;
+    if (!(Nt > 0.0) || !isfinite(Nt) || !(Eg > 0.0) ||
+        !(Nc > 0.0) || !(Nv > 0.0) || !(ni > 0.0) || !(Vt > 0.0))
+        return;
+    double Ei = 0.5 * Eg + 0.5 * Vt * log(Nv / Nc);
+    double Et = clampd(t->Et, 1e-6, Eg - 1e-6);
+    double dg = (t->degen > 0.0 && isfinite(t->degen)) ? t->degen : 1.0;
+    double sn = (t->sig_n > 0.0 && isfinite(t->sig_n)) ? t->sig_n : 1e-15;
+    double sp = (t->sig_p > 0.0 && isfinite(t->sig_p)) ? t->sig_p : 1e-15;
+    const double vth = 1.0e7;              /* cm/s，与 1D 内核同口径 */
+    double e1 = exp(clampd((Et - Ei) / Vt, -700.0, 700.0));
+    double e2 = exp(clampd((Ei - Et) / Vt, -700.0, 700.0));
+    double enA = dg * vth * sn * ni * e1;
+    double epA = vth * sp * ni * e2 / dg;
+    double enD = vth * sn * ni * e1 / dg;
+    double epD = dg * vth * sp * ni * e2;
+    double cn = vth * sn * n;
+    double cp = vth * sp * p;
+    double denA = cn + cp + enA + epA;
+    double denD = cn + cp + enD + epD;
+    double FA = (denA > 1e-300) ? (cn + epA) / denA : 0.0;
+    double FD = (denD > 1e-300) ? (cp + enD) / denD : 0.0;
+    if (t->kind == 0) {                    /* acceptor */
+        double R = Nt * (cn * (1.0 - FA) - enA * FA);
+        double Q = -Nt * FA;
+        *Rout = (isfinite(R) && R > 0.0) ? R : 0.0;
+        *Qout = isfinite(Q) ? Q : 0.0;
+    } else {                               /* donor */
+        double R = Nt * (cn * FD - enD * (1.0 - FD));
+        double Q = Nt * FD;
+        *Rout = (isfinite(R) && R > 0.0) ? R : 0.0;
+        *Qout = isfinite(Q) ? Q : 0.0;
+    }
+}
+
 /* 组装残差（R）与 Jacobian（with_jac 时）。列已按 S=Yn/Zp 缩放。 */
 static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                            const double* psi, const double* Yn,
@@ -568,12 +635,33 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             sn += c->augn[i] * dnp + Aa * p;
             sp += c->augp[i] * dnp + Aa * n;
         }
+        double Qtrap = 0.0, dQdn = 0.0, dQdp = 0.0;
+        if (c->trap_charge && c->trap_idx && c->trap_idx[i] >= 0) {
+            double Rt, Qt;
+            pvk2d_trap_eval(c, i, n, p, &Rt, &Qt);
+            Rr += Rt;
+            Qtrap = Qt;
+            if (with_jac) {
+                double hn = fmax(fabs(n) * 1e-3, 1e-30);
+                double hp = fmax(fabs(p) * 1e-3, 1e-30);
+                double Rt_n, Qt_n, Rt_p, Qt_p;
+                pvk2d_trap_eval(c, i, n + hn, p, &Rt_n, &Qt_n);
+                pvk2d_trap_eval(c, i, n, p + hp, &Rt_p, &Qt_p);
+                sn += (Rt_n - Rt) / hn;
+                sp += (Rt_p - Rt) / hp;
+                dQdn = (Qt_n - Qt) / hn;
+                dQdp = (Qt_p - Qt) / hp;
+            }
+        }
 
         if (!row_is_cons(c, 0, i)) {
-            R[i] = -q * (ni * Z - ni * Y + (c->Nd[i] - c->Na[i])) * c->vol[i];
+            R[i] = -q * (ni * Z - ni * Y + (c->Nd[i] - c->Na[i])
+                         + Qtrap) * c->vol[i];
             if (with_jac) {
-                jadd(c, i, N + i, q * ni * c->vol[i]);
-                jadd(c, i, 2 * N + i, -q * ni * c->vol[i]);
+                jadd(c, i, N + i,
+                     (q * ni - q * dQdn * ni) * c->vol[i]);
+                jadd(c, i, 2 * N + i,
+                     (-q * ni - q * dQdp * ni) * c->vol[i]);
             }
         }
         if (!row_is_cons(c, 1, i)) {
@@ -1103,13 +1191,30 @@ static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
         for (j = lo; j <= iR; ++j) {
             double arg = (psi1[j] + c->u_off[j * nx]) / Vt;
             double nn, pp;
+            int kk = j * nx;
             arg = clampd(arg, -700.0, 700.0);
-            nn = c->ni[j * nx] * exp(arg);
-            pp = c->ni[j * nx] * exp(-arg);
+            nn = c->ni[kk] * exp(arg);
+            pp = c->ni[kk] * exp(-arg);
+            double Qt = 0.0, dQdpsi = 0.0;
+            if (c->trap_charge && c->trap_idx && c->trap_idx[kk] >= 0) {
+                double Rt, Qt0, Rt1, Qt1, Rt2, Qt2;
+                double hn = fmax(fabs(nn) * 1e-3, 1e-30);
+                double hp = fmax(fabs(pp) * 1e-3, 1e-30);
+                pvk2d_trap_eval(c, kk, nn, pp, &Rt, &Qt0);
+                pvk2d_trap_eval(c, kk, nn + hn, pp, &Rt1, &Qt1);
+                pvk2d_trap_eval(c, kk, nn, pp + hp, &Rt2, &Qt2);
+                (void)Rt; (void)Rt1; (void)Rt2;
+                Qt = Qt0;
+                double dQdn = (Qt1 - Qt0) / hn;
+                double dQdp = (Qt2 - Qt0) / hp;
+                dQdpsi = dQdn * (nn / Vt) - dQdp * (pp / Vt);
+            }
             res[j] = (am[j] + ap[j]) * psi1[j] - am[j] * psi1[j - 1]
                      - ap[j] * psi1[j + 1]
-                     - q * (pp - nn + (c->Nd[j * nx] - c->Na[j * nx])) * c->dyw[j];
-            diag[j] = am[j] + ap[j] + q * c->dyw[j] * (nn + pp) / Vt;
+                     - q * (pp - nn + (c->Nd[kk] - c->Na[kk]) + Qt)
+                     * c->dyw[j];
+            diag[j] = am[j] + ap[j] + q * c->dyw[j] * (nn + pp) / Vt
+                      - q * dQdpsi * c->dyw[j];
             lo_a[j] = -am[j];
             up_a[j] = -ap[j];
         }

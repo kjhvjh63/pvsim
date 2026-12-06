@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 5
+#define PVK2D_ABI_VERSION 6
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -51,6 +51,17 @@ typedef struct {
     const double* log_p;
     const double* log_t;
 } pvk2d_dos_table;
+
+/* 单能级陷阱（ABI 6）：占据用 Atlas 式捕获/发射，电荷进 Poisson，
+ * 复合用 capture−emission。Et 统一相对 Ev。 */
+typedef struct {
+    int    kind;       /* 0=acceptor, 1=donor */
+    double Nt;         /* cm^-3 */
+    double Et;         /* eV，相对 Ev */
+    double sig_n;      /* cm^2 */
+    double sig_p;      /* cm^2 */
+    double degen;      /* 退化因子，<=0 时按 1 */
+} pvk2d_trap;
 
 /* 二维网格 + 逐节点参数（全部长度 nx*ny，除 x/y/dxw 外） */
 typedef struct {
@@ -114,6 +125,13 @@ typedef struct {
     int    auger;
     const double* augn;
     const double* augp;
+
+    /* 2D 单能级陷阱（ABI 6）：逐节点表号；trap_charge=0 默认关闭。
+     * 开启时陷阱电荷进 Poisson，复合进连续性方程。 */
+    int    n_trap;
+    const pvk2d_trap* traps;
+    const int* trap_idx;
+    int    trap_charge;
 } pvk2d_mesh;
 
 PVK_API int pvk2d_abi_version(void);
