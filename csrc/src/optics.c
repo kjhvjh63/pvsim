@@ -90,11 +90,67 @@ static void nk_free(pvk_nk* t) {
     t->count = 0;
 }
 
+static int nk_append(pvk_nk* t, double lam_um, double n, double k) {
+    int cnt = t->count;
+    double* nl = (double*)pvk__malloc(sizeof(double) * (size_t)(cnt + 1));
+    double* nn = (double*)pvk__malloc(sizeof(double) * (size_t)(cnt + 1));
+    double* nk = (double*)pvk__malloc(sizeof(double) * (size_t)(cnt + 1));
+    if (!nl || !nn || !nk) {
+        pvk__free(nl); pvk__free(nn); pvk__free(nk);
+        return 0;
+    }
+    memcpy(nl, t->lam_um, sizeof(double) * (size_t)cnt);
+    memcpy(nn, t->n, sizeof(double) * (size_t)cnt);
+    memcpy(nk, t->k, sizeof(double) * (size_t)cnt);
+    nl[cnt] = lam_um; nn[cnt] = n; nk[cnt] = k;
+    pvk__free(t->lam_um); pvk__free(t->n); pvk__free(t->k);
+    t->lam_um = nl; t->n = nn; t->k = nk;
+    t->count = cnt + 1;
+    return 1;
+}
+
+static void nk_reverse(pvk_nk* t) {
+    for (int i = 0, j = t->count - 1; i < j; i++, j--) {
+        double a = t->lam_um[i]; t->lam_um[i] = t->lam_um[j]; t->lam_um[j] = a;
+        a = t->n[i]; t->n[i] = t->n[j]; t->n[j] = a;
+        a = t->k[i]; t->k[i] = t->k[j]; t->k[j] = a;
+    }
+}
+
+/* nk 首列单位消歧（与 Python read_nk 的 eg_eV 口径一致）：
+ * 2.5–3.0 这种既像 µm 又像 eV 的表，用层带隙判断；eV→nm 后
+ * 升序排列，并在 Eg 处补 k=0，避免带隙外把端点 k 钳成常数。 */
+static void nk_normalize_units(pvk_nk* t, double eg_eV, int has_k) {
+    if (!t || t->count < 2) return;
+    double lo = t->lam_um[0], hi = t->lam_um[0];
+    for (int i = 1; i < t->count; i++) {
+        if (t->lam_um[i] < lo) lo = t->lam_um[i];
+        if (t->lam_um[i] > hi) hi = t->lam_um[i];
+    }
+    if (has_k && eg_eV > 1.0 && lo > 1.5 && hi < 20.0) {
+        double ev_lo = PVK_HC_EVNM / hi;   /* nm，最小波长 */
+        double ev_hi = PVK_HC_EVNM / lo;   /* nm，最大波长 */
+        if (ev_lo >= 200.0 && ev_hi <= 1400.0) {
+            for (int i = 0; i < t->count; i++)
+                t->lam_um[i] = PVK_HC_EVNM / t->lam_um[i];
+            if (t->lam_um[0] > t->lam_um[t->count - 1]) nk_reverse(t);
+            double gap_nm = PVK_HC_EVNM / eg_eV;
+            if (gap_nm > t->lam_um[t->count - 1]) {
+                double n_last = t->n[t->count - 1];
+                nk_append(t, gap_nm, n_last, 0.0);
+            }
+            for (int i = 0; i < t->count; i++)
+                t->lam_um[i] *= 1e-3;      /* nm → µm（内部约定） */
+        }
+    }
+}
+
 /* 解析一个 nk 文件；成功返回 1。首行常是「点数」，会被 sscanf<3 自然跳过。 */
-static int nk_parse(const char* path, pvk_nk* out) {
+static int nk_parse(const char* path, pvk_nk* out, int* has_k_out) {
     FILE* f = nk_fopen(path);
     if (!f) return 0;
 
+    int has_k = 1;
     int cap = 256, cnt = 0;
     double* lam = (double*)pvk__malloc(sizeof(double) * (size_t)cap);
     double* nv  = (double*)pvk__malloc(sizeof(double) * (size_t)cap);
@@ -110,6 +166,7 @@ static int nk_parse(const char* path, pvk_nk* out) {
         double a, b, c = 0.0;
         int got = sscanf(line, "%lf %lf %lf", &a, &b, &c);
         if (got < 2) continue;               /* 表头/注释/空行 */
+        if (got < 3) has_k = 0;
         if (!(a > 0.0) || !isfinite(a) || !isfinite(b)) continue;
         if (cnt >= cap) {
             int ncap = cap * 2;
@@ -139,11 +196,13 @@ static int nk_parse(const char* path, pvk_nk* out) {
     out->n = nv;
     out->k = kv;
     out->count = cnt;
+    if (has_k_out) *has_k_out = has_k;
     return 1;
 }
 
 /* 在目录里按材料名找 nk 文件（三种常见命名）。 */
-static int nk_load_for_layer(const char* dir, const char* material, pvk_nk* out) {
+static int nk_load_for_layer(const char* dir, const char* material,
+                             double eg_eV, pvk_nk* out) {
     if (!dir || !dir[0] || !material || !material[0]) return 0;
     static const char* patterns[] = {
         "%s/%s.txt", "%s/%s_nk_wavelength.txt", "%s/%s_nk.txt"
@@ -152,7 +211,11 @@ static int nk_load_for_layer(const char* dir, const char* material, pvk_nk* out)
     for (int i = 0; i < 3; i++) {
         int written = snprintf(path, sizeof(path), patterns[i], dir, material);
         if (written <= 0 || written >= (int)sizeof(path)) continue;
-        if (nk_parse(path, out)) return 1;
+        int has_k = 1;
+        if (nk_parse(path, out, &has_k)) {
+            nk_normalize_units(out, eg_eV, has_k);
+            return 1;
+        }
     }
     return 0;
 }
@@ -445,7 +508,9 @@ PVK_API int pvk_optics_compute(pvk_ctx* ctx,
             for (int li = 0; li < dev->n_layers; li++) {
                 const char* mat = dev->layers[li].material;
                 if (!mat || !mat[0]) mat = dev->layers[li].name;
-                if (nk_load_for_layer(opt->nk_dir, mat, &nks[li])) nk_layers++;
+                if (nk_load_for_layer(opt->nk_dir, mat,
+                                      dev->layers[li].Eg_eV,
+                                      &nks[li])) nk_layers++;
             }
         }
     }
