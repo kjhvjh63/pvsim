@@ -59,6 +59,34 @@ struct pvk_ctx {
     pvk_optics_in last_optics;
     pvk_bias      last_bias;
     int           inputs_valid;   /* 1 = 已被 solve 使用过 */
+    /* ABI 7-lite：固定界面面电荷（可选）。layer 为界面左侧层号，
+     * cm2 为净面密度 (#/cm²)，负值=受主型负电荷；enable=0 关闭。 */
+    int           iface_sheet_enable;
+    int           iface_sheet_layer;
+    double        iface_sheet_cm2;
+    /* ABI 7：界面态占据自洽（与固定 sheet 互斥）。
+     * N_it 为面密度 (#/cm²)，Et 相对 Ev，kind 0=acceptor/1=donor。 */
+    int           iface_trap_enable;
+    double        iface_trap_Nit_cm2;
+    double        iface_trap_Et_eV;
+    double        iface_trap_sn_cm2;
+    double        iface_trap_sp_cm2;
+    double        iface_trap_degen;
+    int           iface_trap_kind;
+    /* ABI 7：界面附近体陷阱薄层（Atlas trap y.min/y.max 的真实物理）。
+     * layer 为薄层所在层号，depth 从该层起点算起。 */
+    int           bulk_slab_enable;
+    int           bulk_slab_layer;
+    double        bulk_slab_depth_nm;
+    double        bulk_slab_Nt_cm3;
+    double        bulk_slab_Et_eV;
+    double        bulk_slab_sn_cm2;
+    double        bulk_slab_sp_cm2;
+    double        bulk_slab_degen;
+    int           bulk_slab_kind;
+    /* 接触模型：0=选择性 cpl（默认；多数 QFL 钉、少数零电流），
+     * 1=cpl 层两端 QFL 都钉（欧姆/无限复合）。 */
+    int           contact_mode;
     /* 1 = state.fields[G_OPT] 与 last_device/last_optics 对应的产生率剖面
      * 一致，solve_dc 可跳过 pvk_optics_compute。build_mesh 会把所有 field
      * 重新 calloc，必须在这里置 0。 */

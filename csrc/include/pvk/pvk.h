@@ -97,6 +97,37 @@ PVK_API int pvk_export_model(pvk_ctx* ctx, int n_cap,
                              double* ni, double* Nd, double* Na,
                              double* hc, int* node_layer, double* u_ref);
 
+/* ABI 7-lite：固定界面面电荷（层间 sheet）。
+ * N_it_cm2 为净面密度 (#/cm²)，负值 = 受主型负电荷；layer 是界面
+ * 左侧层号（0 起，界面在 layer 与 layer+1 之间）。layer<0 或 N=0
+ * 关闭。网格建好后调用；修改会清空 warm-start。结构体布局不变，
+ * 仍可用 PVK_ABI_VERSION=6 的 ABI。 */
+PVK_API int pvk_set_iface_sheet(pvk_ctx* ctx, int layer, double N_it_cm2);
+
+/* ABI 7：界面态占据自洽（与固定 sheet 互斥）。
+ * N_it_cm2 为面密度 (#/cm²)，Et_eV 相对 Ev，kind 0=acceptor/1=donor，
+ * 俘获截面单位 cm²，degen 为简并因子。N=0 或 layer<0 关闭。
+ * 电荷按 Q_it(F)/hc 注入界面节点 Poisson 行；占据随界面侧 n,p 自洽。 */
+PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
+                               double Et_eV, int kind,
+                               double sig_n_cm2, double sig_p_cm2,
+                               double degen);
+
+/* ABI 7：界面附近体陷阱薄层（Atlas trap y.min/y.max 的真实物理）。
+ * layer 为薄层所在层号，depth_nm 从该层起点算起，Nt_cm3 为体密度，
+ * Et_eV 相对 Ev，kind 0=acceptor/1=donor。depth/Nt<=0 或 layer<0
+ * 关闭。占据/复合走 ABI6 体 trap 公式，默认关闭。 */
+PVK_API int pvk_set_bulk_trap_slab(pvk_ctx* ctx, int layer, double depth_nm,
+                                   double Nt_cm3, double Et_eV, int kind,
+                                   double sig_n_cm2, double sig_p_cm2,
+                                   double degen);
+
+/* 接触模型（ABI 兼容新增）：
+ *   0 = 选择性 cpl（默认；多数 QFL 钉在电极、少数零电流）
+ *   1 = cpl 层两端 QFL 都钉在电极（欧姆/无限复合）
+ * 修改会清空 warm-start。 */
+PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode);
+
 #ifdef __cplusplus
 }
 #endif

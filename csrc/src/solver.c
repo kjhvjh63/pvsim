@@ -123,6 +123,16 @@ typedef struct {
     double* chis;       /* chi/Vt + U_ref/Vt */
     double* egs;        /* Eg/Vt */
     double* hc;         /* 控制体宽度 */
+    /* ABI 7-lite：固定界面面电荷（#/cm²，负=受主型电子占据）。
+     * iface_sheet_node<0 表示关闭；电荷按 sheet/hc 注入该节点 Poisson 行。 */
+    int     iface_sheet_node;
+    double  iface_sheet_cm2;
+    /* ABI 7：界面态占据自洽（固定 sheet 关闭时生效）。 */
+    int     iface_trap_enable;
+    double  iface_trap_Nit;     /* #/cm² */
+    double  iface_trap_Et;      /* eV，相对 Ev */
+    double  iface_trap_sn, iface_trap_sp, iface_trap_dg;
+    int     iface_trap_kind;    /* 0=acceptor, 1=donor */
     int*    bc;         /* 0=求解, 1=阴极型 Dirichlet, 2=阳极型 Dirichlet */
     int     eq_minority;/* 1 = 少数载流子退化时用 φ_min=φ_maj 兜底 */
     /* 接触层（隐式）：0=正常, 1=阴极侧接触层, 2=阳极侧接触层。
@@ -138,6 +148,8 @@ typedef struct {
     /* 接触层掩码一旦在冷启动（平衡态）确定就冻结：否则偏压变化会让
      * 掩码随 ψ 漂移，方程组在不同偏压间切换，结果不可复现。 */
     int cpl_frozen;
+    /* 接触模型：0=选择性 cpl（默认），1=cpl 层两端 QFL 都钉（欧姆）。 */
+    int contact_mode;
     /* 本次 mark_contact_layer 里"被释放"（上一步还钉在接触层）的节点数。
      * >0 说明方程集刚变过一次、初值离真解较远，调用方应给 Newton 更多步。 */
     int cpl_released;
@@ -340,6 +352,48 @@ static void trap_eval(const pvk_model* m, int i, double n, double p,
     }
 }
 
+/* ABI 7：界面态面电荷（#/cm²，带符号）。占据用界面右侧节点的
+ * n,p 与带参数（VAg 在 Cs2 侧）；node 越界时退回界面节点。 */
+static double iface_trap_charge(const pvk_model* m, int node,
+                                double n, double p) {
+    if (!m->iface_trap_enable) return 0.0;
+    double Nt = m->iface_trap_Nit;
+    if (!(Nt > 0.0) || !isfinite(Nt)) return 0.0;
+    if (node < 0 || node >= m->n) node = m->iface_sheet_node;
+    if (node < 0 || node >= m->n) return 0.0;
+    double Eg = m->Eg[node], Nc = m->Nc[node], Nv = m->Nv[node];
+    double ni = m->ni[node], Vt = m->Vt;
+    if (!(Eg > 0.0) || !(Nc > 0.0) || !(Nv > 0.0) ||
+        !(ni > 0.0) || !(Vt > 0.0)) return 0.0;
+    double Ei = 0.5 * Eg + 0.5 * Vt * log(Nv / Nc);
+    double Et = clampd(m->iface_trap_Et, 1e-6, Eg - 1e-6);
+    double dg = (m->iface_trap_dg > 0.0 && isfinite(m->iface_trap_dg))
+                ? m->iface_trap_dg : 1.0;
+    double sn = (m->iface_trap_sn > 0.0 && isfinite(m->iface_trap_sn))
+                ? m->iface_trap_sn : 1e-15;
+    double sp = (m->iface_trap_sp > 0.0 && isfinite(m->iface_trap_sp))
+                ? m->iface_trap_sp : 1e-15;
+    const double vth = 1.0e7;
+    double e1 = exp(clampd((Et - Ei) / Vt, -700.0, 700.0));
+    double e2 = exp(clampd((Ei - Et) / Vt, -700.0, 700.0));
+    double enA = dg * vth * sn * ni * e1;
+    double epA = vth * sp * ni * e2 / dg;
+    double cn = vth * sn * n;
+    double cp = vth * sp * p;
+    double denA = cn + cp + enA + epA;
+    double FA = (denA > 1e-300) ? (cn + epA) / denA : 0.0;
+    if (m->iface_trap_kind == 0) {
+        double Q = -Nt * FA;
+        return isfinite(Q) ? Q : 0.0;
+    }
+    double enD = vth * sn * ni * e1 / dg;
+    double epD = dg * vth * sp * ni * e2;
+    double denD = cn + cp + enD + epD;
+    double FD = (denD > 1e-300) ? (cp + enD) / denD : 0.0;
+    double Q = Nt * FD;
+    return isfinite(Q) ? Q : 0.0;
+}
+
 static double recomb_rate(const pvk_model* m, int i, double n, double p) {
     double ni = m->ni[i];
     double np = n * p;
@@ -475,6 +529,12 @@ static double residual(const pvk_model* m, const double* u, double* r,
             trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
         }
         double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        if (i == m->iface_sheet_node) {
+            int sn = (i + 1 < n) ? i + 1 : i;
+            cterm += (m->iface_trap_enable
+                      ? iface_trap_charge(m, sn, nbuf[sn], pbuf[sn])
+                      : m->iface_sheet_cm2) / m->hc[i];
+        }
         r[i] = fterm + cterm;
         {
             double den = fabs(fterm);
@@ -557,20 +617,26 @@ static double residual(const pvk_model* m, const double* u, double* r,
          * 载流子密度仍由 Poisson 与 ψ 自洽给出。Poisson 行保留。 */
         if (m->cpl[i]) {
             int e = m->cpl[i] - 1;
-            int in = (m->cpl[i] == 1) ? i + 1 : i - 1;   /* 朝器件内部 */
-            int has_in = (in >= 0 && in < n);
-            int maj = m->cpl_maj ? m->cpl_maj[i] : 0;
-            if (maj == 1) {          /* 电子多数：钉 φn，空穴零电流 */
-                r[n + i]     = u[n + i] - m->wn_bc[e];
-                r[2 * n + i] = has_in ? u[2*n + i] - u[2*n + in]
-                                      : u[2*n + i] - m->wp_bc[e];
-            } else if (maj == 2) {   /* 空穴多数：钉 φp，电子零电流 */
-                r[2 * n + i] = u[2*n + i] - m->wp_bc[e];
-                r[n + i]     = has_in ? u[n + i] - u[n + in]
-                                      : u[n + i] - m->wn_bc[e];
-            } else {
+            if (m->contact_mode == 1) {
+                /* 欧姆接触：两端 QFL 都钉在电极费米能级 */
                 r[n + i]     = u[n + i]     - m->wn_bc[e];
                 r[2 * n + i] = u[2*n + i]   - m->wp_bc[e];
+            } else {
+                int in = (m->cpl[i] == 1) ? i + 1 : i - 1;   /* 朝器件内部 */
+                int has_in = (in >= 0 && in < n);
+                int maj = m->cpl_maj ? m->cpl_maj[i] : 0;
+                if (maj == 1) {      /* 电子多数：钉 φn，空穴零电流 */
+                    r[n + i]     = u[n + i] - m->wn_bc[e];
+                    r[2 * n + i] = has_in ? u[2*n + i] - u[2*n + in]
+                                          : u[2*n + i] - m->wp_bc[e];
+                } else if (maj == 2) { /* 空穴多数：钉 φp，电子零电流 */
+                    r[2 * n + i] = u[2*n + i] - m->wp_bc[e];
+                    r[n + i]     = has_in ? u[n + i] - u[n + in]
+                                          : u[n + i] - m->wn_bc[e];
+                } else {
+                    r[n + i]     = u[n + i]     - m->wn_bc[e];
+                    r[2 * n + i] = u[2*n + i]   - m->wp_bc[e];
+                }
             }
             double sc = fabs(r[n+i]);
             if (fabs(r[2*n+i]) > sc) sc = fabs(r[2*n+i]);
@@ -732,9 +798,20 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
     }
     out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap);
+    if (i == m->iface_sheet_node) {
+        int sn = (i + 1 < n) ? i + 1 : i;
+        out[0] += (m->iface_trap_enable
+                   ? iface_trap_charge(m, sn, nbuf[sn], pbuf[sn])
+                   : m->iface_sheet_cm2) / m->hc[i];
+    }
 
     if (m->cpl[i]) {
         int e = m->cpl[i] - 1;
+        if (m->contact_mode == 1) {
+            out[1] = u[n + i]     - m->wn_bc[e];
+            out[2] = u[2 * n + i] - m->wp_bc[e];
+            return;
+        }
         int in = (m->cpl[i] == 1) ? i + 1 : i - 1;
         int has_in = (in >= 0 && in < n);
         int maj = m->cpl_maj ? m->cpl_maj[i] : 0;
@@ -1056,6 +1133,7 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
                       double V_app, int eq_minority, double homo) {
     memset(m, 0, sizeof(*m));
     m->eq_minority = eq_minority;
+    m->contact_mode = ctx->contact_mode;
     int n = ctx->mesh.n_node;
     if (n < 3) return PVK_EAPI;
 
@@ -1065,6 +1143,32 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->x = ctx->mesh.x;
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
+
+    /* ABI 7-lite/7：定位固定 sheet 或界面 trap 的注入节点 */
+    m->iface_sheet_node = -1;
+    m->iface_sheet_cm2 = 0.0;
+    m->iface_trap_enable = 0;
+    if (ctx->iface_sheet_enable || ctx->iface_trap_enable) {
+        int layer = ctx->iface_sheet_layer;
+        if (layer < 0 || layer + 1 >= dev->n_layers) return PVK_EINVAL;
+        for (int i = 0; i + 1 < n; i++) {
+            if (m->node_layer[i] == layer &&
+                m->node_layer[i + 1] == layer + 1) {
+                m->iface_sheet_node = i;
+                break;
+            }
+        }
+        if (m->iface_sheet_node < 0) return PVK_EINVAL;
+        m->iface_sheet_cm2 = ctx->iface_sheet_enable
+                             ? ctx->iface_sheet_cm2 : 0.0;
+        m->iface_trap_enable = ctx->iface_trap_enable ? 1 : 0;
+        m->iface_trap_Nit  = ctx->iface_trap_Nit_cm2;
+        m->iface_trap_Et   = ctx->iface_trap_Et_eV;
+        m->iface_trap_sn   = ctx->iface_trap_sn_cm2;
+        m->iface_trap_sp   = ctx->iface_trap_sp_cm2;
+        m->iface_trap_dg   = ctx->iface_trap_degen;
+        m->iface_trap_kind = ctx->iface_trap_kind;
+    }
 
     double Vt = m->Vt;
     const pvk_layer* C = &dev->layers[0];
@@ -1306,6 +1410,34 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             m->hc[i] = 0.5 * m->h[n-2];
         } else {
             m->hc[i] = 0.5 * (m->h[i-1] + m->h[i]);
+        }
+    }
+
+    /* ABI 7：界面附近体陷阱薄层（Atlas trap y 区间）。覆盖该层起点
+     * 起 depth_nm 以内的节点；占用/复合仍走 ABI6 的 trap_eval。 */
+    if (ctx->bulk_slab_enable) {
+        int layer = ctx->bulk_slab_layer;
+        double depth = ctx->bulk_slab_depth_nm * 1e-7;   /* cm */
+        double x0 = 1e300;
+        for (int i = 0; i < n; i++)
+            if (m->node_layer[i] == layer && m->x[i] < x0) x0 = m->x[i];
+        if (x0 < 1e299) {
+            int any = 0;
+            for (int i = 0; i < n; i++) {
+                if (m->node_layer[i] != layer) continue;
+                if (m->x[i] > x0 + depth + 1e-12) continue;
+                m->trap_kind[i] = ctx->bulk_slab_kind;
+                m->trap_Nt[i]   = ctx->bulk_slab_Nt_cm3;
+                m->trap_Et[i]   = ctx->bulk_slab_Et_eV;
+                m->trap_sn[i]   = ctx->bulk_slab_sn_cm2 > 0.0
+                                  ? ctx->bulk_slab_sn_cm2 : 1e-15;
+                m->trap_sp[i]   = ctx->bulk_slab_sp_cm2 > 0.0
+                                  ? ctx->bulk_slab_sp_cm2 : 1e-15;
+                m->trap_dg[i]   = ctx->bulk_slab_degen > 0.0
+                                  ? ctx->bulk_slab_degen : 1.0;
+                any = 1;
+            }
+            if (any) m->trap_charge = 1;
         }
     }
 
@@ -1776,6 +1908,11 @@ static double eq_residual(const pvk_model* m, const double* u, double* r,
     for (int i = 0; i < n; i++) {
         double s = m->Nc[i] > m->Nv[i] ? m->Nc[i] : m->Nv[i];
         double d = m->Nd[i] + m->Na[i];
+        if (i == m->iface_sheet_node) {
+            double qmax = m->iface_trap_enable
+                          ? m->iface_trap_Nit : fabs(m->iface_sheet_cm2);
+            d += qmax / m->hc[i];
+        }
         if (d > s) s = d;
         if (s > Cref) Cref = s;
     }
@@ -1797,6 +1934,12 @@ static double eq_residual(const pvk_model* m, const double* u, double* r,
             trap_eval(m, i, nb[i], pb[i], &Rt, &Qtrap);
         }
         double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        if (i == m->iface_sheet_node) {
+            int sn = (i + 1 < n) ? i + 1 : i;
+            ct += (m->iface_trap_enable
+                   ? iface_trap_charge(m, sn, nb[sn], pb[sn])
+                   : m->iface_sheet_cm2) / m->hc[i];
+        }
         r[i] = ft + ct;
         double a = r[i] / Cref;
         rsum2 += a * a;
@@ -1835,6 +1978,12 @@ static double eq_row(const pvk_model* m, const double* u, int i,
         trap_eval(m, i, nb[i], pb[i], &Rt, &Qtrap);
     }
     double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+    if (i == m->iface_sheet_node) {
+        int sn = (i + 1 < m->n) ? i + 1 : i;
+        ct += (m->iface_trap_enable
+               ? iface_trap_charge(m, sn, nb[sn], pb[sn])
+               : m->iface_sheet_cm2) / m->hc[i];
+    }
     return ft + ct;
 }
 
@@ -1849,6 +1998,8 @@ static void eq_neutral_guess(const pvk_model* m, double* u) {
         double A_ = m->Nc[i] * exp(clampd(m->chis[i], -280.0, 280.0));
         double B_ = m->Nv[i] * exp(clampd(-(m->chis[i] + m->egs[i]), -280.0, 280.0));
         double D = m->Nd[i] - m->Na[i];
+        if (i == m->iface_sheet_node)
+            D += m->iface_sheet_cm2 / m->hc[i];
         double disc = D * D + 4.0 * A_ * B_;
         double z = 1.0;
         if (disc > 0.0 && A_ > 0.0) {

@@ -125,6 +125,50 @@ int main(void) {
     free(x_cm); free(m_eps); free(chis); free(egs); free(Nc); free(Nv);
     free(ni); free(Nd); free(Na); free(hc); free(node_layer);
 
+    /* ABI 7-lite：固定界面 sheet（layer 1/2 之间） */
+    rc = pvk_set_iface_sheet(ctx, 1, -1e11);
+    CHECK(rc == PVK_OK, "set_iface_sheet");
+    rc = pvk_set_iface_sheet(ctx, 99, -1e11);
+    CHECK(rc != PVK_OK, "set_iface_sheet must reject bad layer");
+    memset(&info, 0, sizeof(info));
+    rc = pvk_solve_dc(ctx, &dev, &opt, &bias, &info);
+    CHECK(rc == PVK_OK && info.converged, "solve with iface sheet");
+    rc = pvk_set_iface_sheet(ctx, 1, 0.0);
+    CHECK(rc == PVK_OK, "set_iface_sheet disable");
+    printf("iface sheet ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
+    /* ABI 7：界面态占据自洽 */
+    rc = pvk_set_iface_trap(ctx, 1, 1e10, 0.1, 0, 1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "set_iface_trap");
+    rc = pvk_set_iface_trap(ctx, 99, 1e10, 0.1, 0, 1e-15, 1e-15, 1.0);
+    CHECK(rc != PVK_OK, "set_iface_trap must reject bad layer");
+    memset(&info, 0, sizeof(info));
+    rc = pvk_solve_dc(ctx, &dev, &opt, &bias, &info);
+    CHECK(rc == PVK_OK && info.converged, "solve with iface trap");
+    rc = pvk_set_iface_trap(ctx, 1, 0.0, 0.0, 0, 1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "set_iface_trap disable");
+    printf("iface trap ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
+    /* ABI 7：体陷阱薄层 */
+    rc = pvk_set_bulk_trap_slab(ctx, 1, 50.0, 1e17, 0.1, 0,
+                                1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "set_bulk_trap_slab");
+    memset(&info, 0, sizeof(info));
+    rc = pvk_solve_dc(ctx, &dev, &opt, &bias, &info);
+    CHECK(rc == PVK_OK && info.converged, "solve with bulk trap slab");
+    rc = pvk_set_bulk_trap_slab(ctx, 1, 0.0, 0.0, 0.0, 0,
+                                1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "set_bulk_trap_slab disable");
+    printf("bulk slab ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
+    /* 接触模型 setter */
+    rc = pvk_set_contact_mode(ctx, 1);
+    CHECK(rc == PVK_OK, "set_contact_mode 1");
+    rc = pvk_set_contact_mode(ctx, 2);
+    CHECK(rc != PVK_OK, "set_contact_mode must reject bad mode");
+    rc = pvk_set_contact_mode(ctx, 0);
+    CHECK(rc == PVK_OK, "set_contact_mode 0");
+
     /* destroy */
     pvk_destroy(ctx);
     printf("ALL TESTS PASSED\n");
