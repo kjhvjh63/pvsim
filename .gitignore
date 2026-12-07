@@ -1,5 +1,7 @@
 # C 内核构建产物（CMake + MinGW）
 csrc/build*/
+# ctest 在源码树里留下的临时日志
+csrc/Testing/
 
 # Python 缓存
 __pycache__/
