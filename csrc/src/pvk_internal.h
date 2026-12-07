@@ -73,6 +73,10 @@ struct pvk_ctx {
     double        iface_trap_sp_cm2;
     double        iface_trap_degen;
     int           iface_trap_kind;
+    /* 占据取界面哪一侧：0=右侧（layer+1，默认/旧行为），1=左侧（layer）。 */
+    int           iface_trap_side;
+    /* 0=Q+R（默认），1=仅 R_it（忽略面电荷），2=仅 Q_it（忽略复合）。 */
+    int           iface_trap_mode;
     /* ABI 7：界面附近体陷阱薄层（Atlas trap y.min/y.max 的真实物理）。
      * layer 为薄层所在层号，depth 从该层起点算起。 */
     int           bulk_slab_enable;
@@ -84,6 +88,8 @@ struct pvk_ctx {
     double        bulk_slab_sp_cm2;
     double        bulk_slab_degen;
     int           bulk_slab_kind;
+    /* 0=Q+R（默认），1=仅 R，2=仅 Q（只作用于薄层节点）。 */
+    int           bulk_slab_mode;
     /* 接触模型：0=选择性 cpl（默认；多数 QFL 钉、少数零电流），
      * 1=cpl 层两端 QFL 都钉（欧姆/无限复合）。 */
     int           contact_mode;

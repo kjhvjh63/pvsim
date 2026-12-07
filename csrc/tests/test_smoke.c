@@ -149,6 +149,39 @@ int main(void) {
     CHECK(rc == PVK_OK, "set_iface_trap disable");
     printf("iface trap ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
 
+    /* ABI 7：界面陷阱侧别（1=左侧节点；0=右侧，旧行为） */
+    rc = pvk_set_iface_trap_side(ctx, 1, 1e10, 0.1, 0,
+                                 1e-15, 1e-15, 1.0, 1);
+    CHECK(rc == PVK_OK, "set_iface_trap_side left");
+    memset(&info, 0, sizeof(info));
+    rc = pvk_solve_dc(ctx, &dev, &opt, &bias, &info);
+    CHECK(rc == PVK_OK && info.converged, "solve with iface trap left");
+    rc = pvk_set_iface_trap_side(ctx, 1, 1e10, 0.1, 0,
+                                 1e-15, 1e-15, 1.0, 2);
+    CHECK(rc != PVK_OK, "set_iface_trap_side must reject side");
+    rc = pvk_set_iface_trap_side(ctx, 1, 0.0, 0.0, 0,
+                                 1e-15, 1e-15, 1.0, 0);
+    CHECK(rc == PVK_OK, "set_iface_trap_side disable");
+    printf("iface trap side ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
+    /* ABI 7：界面态作用模式（0=Q+R, 1=R only, 2=Q only） */
+    rc = pvk_set_iface_trap_side(ctx, 1, 1e10, 0.1, 0,
+                                 1e-15, 1e-15, 1.0, 1);
+    CHECK(rc == PVK_OK, "set_iface_trap_side for mode");
+    rc = pvk_set_iface_trap_mode(ctx, 1);
+    CHECK(rc == PVK_OK, "set_iface_trap_mode R-only");
+    memset(&info, 0, sizeof(info));
+    rc = pvk_solve_dc(ctx, &dev, &opt, &bias, &info);
+    CHECK(rc == PVK_OK && info.converged, "solve with iface trap R-only");
+    rc = pvk_set_iface_trap_mode(ctx, 3);
+    CHECK(rc != PVK_OK, "set_iface_trap_mode must reject mode");
+    rc = pvk_set_iface_trap_mode(ctx, 0);
+    CHECK(rc == PVK_OK, "set_iface_trap_mode reset");
+    rc = pvk_set_iface_trap_side(ctx, 1, 0.0, 0.0, 0,
+                                 1e-15, 1e-15, 1.0, 0);
+    CHECK(rc == PVK_OK, "disable after mode test");
+    printf("iface trap mode ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
     /* ABI 7：体陷阱薄层 */
     rc = pvk_set_bulk_trap_slab(ctx, 1, 50.0, 1e17, 0.1, 0,
                                 1e-15, 1e-15, 1.0);
@@ -160,6 +193,21 @@ int main(void) {
                                 1e-15, 1e-15, 1.0);
     CHECK(rc == PVK_OK, "set_bulk_trap_slab disable");
     printf("bulk slab ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
+
+    /* ABI 7：体薄层作用模式 */
+    rc = pvk_set_bulk_trap_slab(ctx, 1, 50.0, 1e15, 0.1, 0,
+                                1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "bulk slab for mode");
+    rc = pvk_set_bulk_trap_slab_mode(ctx, 1);
+    CHECK(rc == PVK_OK, "bulk slab mode R-only");
+    rc = pvk_set_bulk_trap_slab_mode(ctx, 3);
+    CHECK(rc != PVK_OK, "bulk slab mode must reject");
+    rc = pvk_set_bulk_trap_slab_mode(ctx, 0);
+    CHECK(rc == PVK_OK, "bulk slab mode reset");
+    rc = pvk_set_bulk_trap_slab(ctx, 1, 0.0, 0.0, 0.0, 0,
+                                1e-15, 1e-15, 1.0);
+    CHECK(rc == PVK_OK, "bulk slab disable after mode");
+    printf("bulk slab mode ok: J=%g mA/cm2\n", info.J_total_mA_cm2);
 
     /* 接触模型 setter */
     rc = pvk_set_contact_mode(ctx, 1);

@@ -107,11 +107,24 @@ PVK_API int pvk_set_iface_sheet(pvk_ctx* ctx, int layer, double N_it_cm2);
 /* ABI 7：界面态占据自洽（与固定 sheet 互斥）。
  * N_it_cm2 为面密度 (#/cm²)，Et_eV 相对 Ev，kind 0=acceptor/1=donor，
  * 俘获截面单位 cm²，degen 为简并因子。N=0 或 layer<0 关闭。
- * 电荷按 Q_it(F)/hc 注入界面节点 Poisson 行；占据随界面侧 n,p 自洽。 */
+ * 电荷按 Q_it(F)/hc 注入界面节点 Poisson 行；面复合 R_it/hc 计入
+ * 界面节点连续性；占据/复合随界面侧 n,p 自洽。 */
 PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
                                double Et_eV, int kind,
                                double sig_n_cm2, double sig_p_cm2,
                                double degen);
+
+/* ABI 7：同 pvk_set_iface_trap，额外指定占据取界面哪一侧的载流子：
+ * side=0 右侧（layer+1，默认/旧行为），side=1 左侧（layer）。
+ * 例如 Cs2/Cu2O 界面的 VBi 在 Cs2 侧，应传 side=1。 */
+PVK_API int pvk_set_iface_trap_side(pvk_ctx* ctx, int layer, double N_it_cm2,
+                                    double Et_eV, int kind,
+                                    double sig_n_cm2, double sig_p_cm2,
+                                    double degen, int side);
+
+/* ABI 7：界面态作用模式（在 set_iface_trap 后调用）：
+ * 0=Q_it+R_it（默认），1=仅 R_it（忽略面电荷），2=仅 Q_it。 */
+PVK_API int pvk_set_iface_trap_mode(pvk_ctx* ctx, int mode);
 
 /* ABI 7：界面附近体陷阱薄层（Atlas trap y.min/y.max 的真实物理）。
  * layer 为薄层所在层号，depth_nm 从该层起点算起，Nt_cm3 为体密度，
@@ -121,6 +134,10 @@ PVK_API int pvk_set_bulk_trap_slab(pvk_ctx* ctx, int layer, double depth_nm,
                                    double Nt_cm3, double Et_eV, int kind,
                                    double sig_n_cm2, double sig_p_cm2,
                                    double degen);
+
+/* ABI 7：体薄层作用模式：0=Q+R（默认），1=仅 R，2=仅 Q。
+ * 只作用于 bulk_trap_slab 覆盖的节点，不影响普通体 trap。 */
+PVK_API int pvk_set_bulk_trap_slab_mode(pvk_ctx* ctx, int mode);
 
 /* 接触模型（ABI 兼容新增）：
  *   0 = 选择性 cpl（默认；多数 QFL 钉在电极、少数零电流）

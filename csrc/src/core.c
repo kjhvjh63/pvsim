@@ -102,6 +102,8 @@ PVK_API pvk_ctx* pvk_create(pvk_log_fn log_cb, void* user) {
     ctx->iface_trap_sp_cm2  = 1e-15;
     ctx->iface_trap_degen   = 1.0;
     ctx->iface_trap_kind    = 0;
+    ctx->iface_trap_side    = 0;
+    ctx->iface_trap_mode    = 0;
     ctx->bulk_slab_enable   = 0;
     ctx->bulk_slab_layer    = -1;
     ctx->bulk_slab_depth_nm = 0.0;
@@ -111,6 +113,7 @@ PVK_API pvk_ctx* pvk_create(pvk_log_fn log_cb, void* user) {
     ctx->bulk_slab_sp_cm2   = 1e-15;
     ctx->bulk_slab_degen    = 1.0;
     ctx->bulk_slab_kind     = 0;
+    ctx->bulk_slab_mode     = 0;
     ctx->contact_mode       = 0;
 
     /* 求解器默认选项 —— 与 Python SolverOpts 默认值一致 */
@@ -206,15 +209,18 @@ PVK_API int pvk_set_iface_sheet(pvk_ctx* ctx, int layer, double N_it_cm2) {
     return PVK_OK;
 }
 
-PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
+static int set_iface_trap_impl(pvk_ctx* ctx, int layer, double N_it_cm2,
                                double Et_eV, int kind,
                                double sig_n_cm2, double sig_p_cm2,
-                               double degen) {
+                               double degen, int side) {
     if (!ctx) return PVK_EINVAL;
     if (!isfinite(N_it_cm2) || !isfinite(Et_eV)) return PVK_EINVAL;
     if (kind != 0 && kind != 1) return PVK_EINVAL;
+    if (side != 0 && side != 1) return PVK_EINVAL;
     if (layer < 0 || N_it_cm2 == 0.0) {
         ctx->iface_trap_enable = 0;
+        ctx->iface_trap_side   = 0;
+        ctx->iface_trap_mode   = 0;
         ctx->have_solution = 0;
         return PVK_OK;
     }
@@ -223,6 +229,7 @@ PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
         for (int i = 0; i + 1 < ctx->mesh.n_node; i++) {
             if (ctx->mesh.node_layer[i] == layer &&
                 ctx->mesh.node_layer[i + 1] == layer + 1) {
+                if (side == 1 && i == 0) return PVK_EINVAL;
                 found = 1;
                 break;
             }
@@ -239,8 +246,37 @@ PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
     ctx->iface_trap_sn_cm2  = sig_n_cm2 > 0.0 ? sig_n_cm2 : 1e-15;
     ctx->iface_trap_sp_cm2  = sig_p_cm2 > 0.0 ? sig_p_cm2 : 1e-15;
     ctx->iface_trap_degen   = degen > 0.0 ? degen : 1.0;
+    ctx->iface_trap_side    = side;
+    ctx->iface_trap_mode    = 0;
     ctx->have_solution = 0;
     ctx->last_J = 0.0;
+    return PVK_OK;
+}
+
+PVK_API int pvk_set_iface_trap(pvk_ctx* ctx, int layer, double N_it_cm2,
+                               double Et_eV, int kind,
+                               double sig_n_cm2, double sig_p_cm2,
+                               double degen) {
+    return set_iface_trap_impl(ctx, layer, N_it_cm2, Et_eV, kind,
+                               sig_n_cm2, sig_p_cm2, degen, 0);
+}
+
+PVK_API int pvk_set_iface_trap_side(pvk_ctx* ctx, int layer, double N_it_cm2,
+                                    double Et_eV, int kind,
+                                    double sig_n_cm2, double sig_p_cm2,
+                                    double degen, int side) {
+    return set_iface_trap_impl(ctx, layer, N_it_cm2, Et_eV, kind,
+                               sig_n_cm2, sig_p_cm2, degen, side);
+}
+
+PVK_API int pvk_set_iface_trap_mode(pvk_ctx* ctx, int mode) {
+    if (!ctx) return PVK_EINVAL;
+    if (mode < 0 || mode > 2) return PVK_EINVAL;
+    if (ctx->iface_trap_mode != mode) {
+        ctx->iface_trap_mode = mode;
+        ctx->have_solution = 0;
+        ctx->last_J = 0.0;
+    }
     return PVK_OK;
 }
 
@@ -254,6 +290,7 @@ PVK_API int pvk_set_bulk_trap_slab(pvk_ctx* ctx, int layer, double depth_nm,
     if (kind != 0 && kind != 1) return PVK_EINVAL;
     if (layer < 0 || depth_nm <= 0.0 || Nt_cm3 <= 0.0) {
         ctx->bulk_slab_enable = 0;
+        ctx->bulk_slab_mode   = 0;
         ctx->have_solution = 0;
         return PVK_OK;
     }
@@ -273,8 +310,20 @@ PVK_API int pvk_set_bulk_trap_slab(pvk_ctx* ctx, int layer, double depth_nm,
     ctx->bulk_slab_sn_cm2   = sig_n_cm2 > 0.0 ? sig_n_cm2 : 1e-15;
     ctx->bulk_slab_sp_cm2   = sig_p_cm2 > 0.0 ? sig_p_cm2 : 1e-15;
     ctx->bulk_slab_degen    = degen > 0.0 ? degen : 1.0;
+    ctx->bulk_slab_mode     = 0;
     ctx->have_solution = 0;
     ctx->last_J = 0.0;
+    return PVK_OK;
+}
+
+PVK_API int pvk_set_bulk_trap_slab_mode(pvk_ctx* ctx, int mode) {
+    if (!ctx) return PVK_EINVAL;
+    if (mode < 0 || mode > 2) return PVK_EINVAL;
+    if (ctx->bulk_slab_mode != mode) {
+        ctx->bulk_slab_mode = mode;
+        ctx->have_solution = 0;
+        ctx->last_J = 0.0;
+    }
     return PVK_OK;
 }
 
