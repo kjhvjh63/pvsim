@@ -236,6 +236,9 @@ PVK_API int pvk_build_mesh(pvk_ctx* ctx, const pvk_device* dev) {
     pvk__free(n_int);
     pvk__free(lp);
 
+    /* ABI 7：网格重建后按新节点数重建离子浓度（层外 0，初始 c0） */
+    pvk__ion_reset(ctx);
+
     pvk__log(ctx, PVK_LOG_INFO, "pvk_build_mesh: mesh built");
     return PVK_OK;
 }

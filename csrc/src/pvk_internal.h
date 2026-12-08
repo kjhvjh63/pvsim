@@ -98,6 +98,16 @@ struct pvk_ctx {
      * 重新 calloc，必须在这里置 0。 */
     int           optics_valid;
 
+    /* ── ABI 7：可动离子（单一离子种类） ──
+     * ion_c 为 [mesh.n_node] 浓度 cm⁻³（层外 0），由 ctx 拥有；
+     * Poisson 按 z*ion_c 注入，离子步进用 pvk_ion_step。 */
+    int           ion_enable;
+    int           ion_layer;
+    double        ion_z;
+    double        ion_D_cm2s;
+    double        ion_c0_cm3;
+    double*       ion_c;
+
     /* ── 上次收敛解的 warm-start 标记 ──
      * fields[PSI/PHIN/PHIP] 在两次 solve_dc 之间保留，作为下一次
      * Newton 的初值；last_V_applied 用于按 ΔV 做线性外推。 */
@@ -132,6 +142,11 @@ int   pvk__ensure_field_buf(pvk_ctx* ctx, int field_id);
 /* 释放缓存的上一次 device 副本（含每层 strdup 的 name/material）。
  * 注意：last_optics 里的 wl_nm/flux 是"借用"调用方的指针，不在此释放。 */
 void  pvk__release_cached_device(pvk_ctx* ctx);
+
+/* ABI 7：按当前网格重建离子浓度数组并重置为 c0（层外 0）。
+ * 未启用或网格未建立时释放后置 NULL。由 pvk_build_mesh 与
+ * pvk_set_ion_migration 调用；实现见 ion.c。 */
+void  pvk__ion_reset(pvk_ctx* ctx);
 
 #ifdef __cplusplus
 }

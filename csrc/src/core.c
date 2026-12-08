@@ -145,6 +145,9 @@ PVK_API void pvk_destroy(pvk_ctx* ctx) {
     pvk__free(ctx->mesh.x);
     pvk__free(ctx->mesh.node_layer);
     pvk__free(ctx->mesh.dx);
+    /* ABI 7：离子浓度数组（ctx 拥有） */
+    pvk__free(ctx->ion_c);
+    ctx->ion_c = NULL;
 
     /* state fields */
     for (int i = 0; i < PVK_FIELD_COUNT; i++) {

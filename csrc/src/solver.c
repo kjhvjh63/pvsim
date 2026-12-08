@@ -139,6 +139,13 @@ typedef struct {
     int     bulk_slab_first, bulk_slab_last;
     int*    bc;         /* 0=求解, 1=阴极型 Dirichlet, 2=阳极型 Dirichlet */
     int     eq_minority;/* 1 = 少数载流子退化时用 φ_min=φ_maj 兜底 */
+    /* ABI 7：固定离子电荷，ctx 拥有；层外为 0。
+     * Poisson 与 trap 同口径：cterm += z*ion_c[i]。
+     * ion_scale 跟随带边 homotopy 的 homo（homo 同时缩放掺杂）：
+     * t=0 时固定电荷为零，t=1 还原全部离子电荷。 */
+    const double* ion_c;
+    double  ion_z;
+    double  ion_scale;
     /* 接触层（隐式）：0=正常, 1=阴极侧接触层, 2=阳极侧接触层。
      * 这些节点的连续性行换成 φ 的边界方程：多数载流子钉在电极费米能级
      * （无限复合），少子沿层平到体内（零电流，选择性接触）。Poisson 仍求解。 */
@@ -575,6 +582,7 @@ static double residual(const pvk_model* m, const double* u, double* r,
             trap_eval_mode(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
         }
         double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        if (m->ion_c) cterm += m->ion_z * m->ion_scale * m->ion_c[i];
         if (i == m->iface_sheet_node) {
             int sn = iface_trap_node(m, i);
             double qs = m->iface_sheet_cm2;
@@ -851,6 +859,7 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
     }
     out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap);
+    if (m->ion_c) out[0] += m->ion_z * m->ion_scale * m->ion_c[i];
     if (i == m->iface_sheet_node) {
         int sn = iface_trap_node(m, i);
         double qs = m->iface_sheet_cm2;
@@ -1203,6 +1212,10 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->x = ctx->mesh.x;
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
+    /* ABI 7：离子电荷指针（ctx 持久拥有；每次 model_init 重新挂接） */
+    m->ion_c = (ctx->ion_enable && ctx->ion_c) ? ctx->ion_c : NULL;
+    m->ion_z = ctx->ion_z;
+    m->ion_scale = (homo > 0.0) ? (homo < 1.0 ? homo : 1.0) : 0.0;
 
     /* ABI 7-lite/7：定位固定 sheet 或界面 trap 的注入节点 */
     m->iface_sheet_node = -1;
@@ -2010,6 +2023,7 @@ static double eq_residual(const pvk_model* m, const double* u, double* r,
             trap_eval_mode(m, i, nb[i], pb[i], &Rt, &Qtrap);
         }
         double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        if (m->ion_c) ct += m->ion_z * m->ion_scale * m->ion_c[i];
         if (i == m->iface_sheet_node) {
             int sn = iface_trap_node(m, i);
             double qs = m->iface_sheet_cm2;
@@ -2056,6 +2070,7 @@ static double eq_row(const pvk_model* m, const double* u, int i,
         trap_eval_mode(m, i, nb[i], pb[i], &Rt, &Qtrap);
     }
     double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+    if (m->ion_c) ct += m->ion_z * m->ion_scale * m->ion_c[i];
     if (i == m->iface_sheet_node) {
         int sn = iface_trap_node(m, i);
         double qs = m->iface_sheet_cm2;
@@ -2078,6 +2093,7 @@ static void eq_neutral_guess(const pvk_model* m, double* u) {
         double A_ = m->Nc[i] * exp(clampd(m->chis[i], -280.0, 280.0));
         double B_ = m->Nv[i] * exp(clampd(-(m->chis[i] + m->egs[i]), -280.0, 280.0));
         double D = m->Nd[i] - m->Na[i];
+        if (m->ion_c) D += m->ion_z * m->ion_scale * m->ion_c[i];
         if (i == m->iface_sheet_node)
             D += m->iface_sheet_cm2 / m->hc[i];
         double disc = D * D + 4.0 * A_ * B_;

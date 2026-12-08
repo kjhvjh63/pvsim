@@ -21,7 +21,7 @@ extern "C" {
 /* ------------------------------------------------------------ */
 /* ABI contract.  Bump when any public struct or function sig
  * changes.  Internal-only (pvk_internal.h) changes DO NOT bump. */
-#define PVK_ABI_VERSION 6
+#define PVK_ABI_VERSION 7
 
 /* ------------------------------------------------------------ */
 /* PVK_API — DLL export/import decorator (Windows) or no-op (POSIX).
@@ -144,6 +144,37 @@ PVK_API int pvk_set_bulk_trap_slab_mode(pvk_ctx* ctx, int mode);
  *   1 = cpl 层两端 QFL 都钉在电极（欧姆/无限复合）
  * 修改会清空 warm-start。 */
 PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode);
+
+/* ---------------- ABI 7：可动离子迁移（卤素空位等） ----------------
+ * 连续介质模型：单一可动离子种类，只在 layer 内可动（层外强制 0），
+ * 层两端零通量（阻挡电极）。Poisson 电荷按 z*c 进入（与 trap 同口径）。
+ * 迁移率取 Nernst–Einstein μ = D·q/(kBT)，不做第一性原理。 */
+
+/* 启用/配置离子：layer 为可动层号（0 起，通常吸收层），z=+1/-1
+ * （z=0 合法，仅纯扩散诊断，无离子电荷），D_cm2s 单位 cm²/s，
+ * c0_cm3 为均匀初始浓度 cm⁻³。
+ * layer<0 或 D<=0 或 c0<=0 关闭。网格已建立时立即重置离子剖面为 c0
+ * （层外 0）；网格尚未建立时延迟到 pvk_build_mesh。
+ * 修改会清空 warm-start（固定电荷变了，旧 ψ 不再对应新方程）。 */
+PVK_API int pvk_set_ion_migration(pvk_ctx* ctx, int layer, double z,
+                                  double D_cm2s, double c0_cm3);
+
+/* 覆盖离子剖面（初始化/斜坡/回灌）：n 必须等于当前节点数
+ * pvk_node_count(ctx)（网格未建立时返回 PVK_EINVAL）；值必须有限且 >=0；
+ * 写入后 layer 外强制置 0。需先 pvk_set_ion_migration 启用。 */
+PVK_API int pvk_set_ion_profile(pvk_ctx* ctx, int n, const double* c_cm3);
+
+/* 导出当前离子剖面：n_cap 必须 >= 节点数；写出 n_node 个值 cm⁻³。 */
+PVK_API int pvk_get_ion_profile(pvk_ctx* ctx, int n_cap, double* c_cm3);
+
+/* 离子连续性隐式 Euler 推进一步（SG 有限体积，与 Python M1 原型
+ * scripts/probe_ion_migration.py 同离散）：
+ *   F_{k+1/2} = D/h·(B(δ)c_k − B(−δ)c_{k+1}), δ = z(ψ_{k+1}−ψ_k)/Vt
+ *   hc_k(c_k^{n+1}−c_k^n)/dt + F_k − F_{k−1} = 0
+ * 使用上一次 pvk_solve_dc 收敛的 ψ（未收敛过返回 PVK_EAPI）；
+ * 层两端零通量。dt 必须 >0。返回 PVK_OK / PVK_EINVAL / PVK_EAPI /
+ * PVK_EMATH（非有限或三对角奇异）。 */
+PVK_API int pvk_ion_step(pvk_ctx* ctx, double dt_s);
 
 #ifdef __cplusplus
 }
