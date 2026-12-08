@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 6
+#define PVK2D_ABI_VERSION 7
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -156,6 +156,25 @@ PVK_API int pvk2d_set_conmob(pvk2d_ctx* ctx, const unsigned char* mask,
 /* ABI 6 补充：trap 电荷/复合的全局缩放（0..1，默认 1）。
  * 用于强 trap continuation：先解 trap-free 态，再逐步加到 1。 */
 PVK_API int pvk2d_set_trap_scale(pvk2d_ctx* ctx, double scale);
+
+/* ABI 7：可动离子迁移（单一种类，连续介质）。
+ *
+ * 区域固定为 mesh->gen 掩码（吸收层，1=参与）；掩码必须在 set_mesh 时
+ * 给出且至少覆盖一个节点。须在 set_mesh 之后调用。
+ * 参数非法（D<=0 或 c0<=0）时关闭迁移并把剖面清零（z=0 合法：纯扩散诊断）。
+ * 开启/改参后内部状态失效，下一次 solve 会按当前离子电荷重算平衡态。 */
+PVK_API int pvk2d_set_ion_migration(pvk2d_ctx* ctx, double z,
+                                    double D_cm2s, double c0_cm3);
+
+/* 离子剖面（cm^-3，长度 nx*ny）；掩码外强制为 0。
+ * set 校验全部值为有限非负数；get 原样拷出整个数组。 */
+PVK_API int pvk2d_set_ion_profile(pvk2d_ctx* ctx, const double* c);
+PVK_API int pvk2d_get_ion_profile(pvk2d_ctx* ctx, double* c);
+
+/* 固定当前已收敛 ψ，做一步隐式 Euler + Scharfetter–Gummel 五点推进。
+ * 控制体 dxw*dyw；掩码边界零通量（只装配两端都在掩码内的边）；
+ * 线性解为离子子系统的 Jacobi 预条件 BiCGSTAB。 */
+PVK_API int pvk2d_ion_step(pvk2d_ctx* ctx, double dt_s);
 
 /* 平衡初值（暗态 V=0）。solve 首次调用会自动执行。 */
 PVK_API int pvk2d_equilibrium(pvk2d_ctx* ctx);

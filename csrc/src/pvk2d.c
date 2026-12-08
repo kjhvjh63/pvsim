@@ -64,6 +64,13 @@ struct pvk2d_ctx {
     int trap_charge;
     double trap_scale;         /* 0..1，默认 1；continuation 用 */
 
+    /* ABI 7：可动离子（单一种类；区域 = gen 掩码） */
+    int ion_enable;            /* 0=关闭（默认） */
+    double ion_z;              /* 电荷数 */
+    double ion_D_cm2s;         /* 扩散系数 cm²/s */
+    double ion_c0_cm3;         /* 初始浓度 cm^-3 */
+    double *ion_c;             /* [N]，掩码外恒 0 */
+
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
 
@@ -141,6 +148,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->mun0); F(c->mup0); F(c->conmob_mask);
     F(c->augn); F(c->augp);
     F(c->traps); F(c->trap_idx);
+    F(c->ion_c);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -177,6 +185,16 @@ static int pvk2d_copy_b(pvk2d_ctx* c, unsigned char** dst,
     if (!*dst) { pvk2d_seterr(c, "out of memory"); return -1; }
     memcpy(*dst, src, (size_t)n);
     return 0;
+}
+
+/* 离子剖面重置：掩码内 c0，掩码外 0（未开启时全 0）。 */
+static void pvk2d_ion_reset_profile(pvk2d_ctx* c) {
+    int i;
+    if (!c || !c->ion_c) return;
+    memset(c->ion_c, 0, sizeof(double) * (size_t)c->N);
+    if (!c->ion_enable || !c->gen) return;
+    for (i = 0; i < c->N; ++i)
+        if (c->gen[i]) c->ion_c[i] = c->ion_c0_cm3;
 }
 
 static int pvk2d_build_pattern(pvk2d_ctx* c) {
@@ -393,6 +411,7 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
     c->Yn_bak = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->Zp_bak = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->G = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->ion_c = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->srow = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->rhs = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->du = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
@@ -406,9 +425,11 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
     c->w5 = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->w6 = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     if (!c->psi || !c->Yn || !c->Zp || !c->psi_bak || !c->Yn_bak || !c->Zp_bak ||
-        !c->G || !c->srow || !c->rhs || !c->du || !c->du2 || !c->rtmp || !c->rbuf ||
+        !c->G || !c->ion_c || !c->srow || !c->rhs || !c->du || !c->du2 || !c->rtmp || !c->rbuf ||
         !c->w1 || !c->w2 || !c->w3 || !c->w4 || !c->w5 || !c->w6)
         return PVK_EMEM;
+
+    pvk2d_ion_reset_profile(c);
 
     if (pvk2d_build_pattern(c) != 0) return PVK_EMEM;
 
@@ -660,8 +681,10 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         }
 
         if (!row_is_cons(c, 0, i)) {
-            R[i] = -q * (ni * Z - ni * Y + (c->Nd[i] - c->Na[i])
-                         + Qtrap) * c->vol[i];
+            /* 离子电荷为常数项（剖面在 solve 内冻结），只进残差，不进雅可比。 */
+            double cterm = ni * Z - ni * Y + (c->Nd[i] - c->Na[i]) + Qtrap;
+            if (c->ion_enable && c->ion_c) cterm += c->ion_z * c->ion_c[i];
+            R[i] = -q * cterm * c->vol[i];
             if (with_jac) {
                 jadd(c, i, N + i,
                      (q * ni - q * dQdn * ni) * c->vol[i]);
@@ -1214,10 +1237,12 @@ static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
                 double dQdp = (Qt2 - Qt0) / hp;
                 dQdpsi = dQdn * (nn / Vt) - dQdp * (pp / Vt);
             }
+            double ct = pp - nn + (c->Nd[kk] - c->Na[kk]) + Qt;
+            /* 平衡态沿第 0 列求解（与 Nd/Na 同口径）；离子电荷为常数项。 */
+            if (c->ion_enable && c->ion_c) ct += c->ion_z * c->ion_c[kk];
             res[j] = (am[j] + ap[j]) * psi1[j] - am[j] * psi1[j - 1]
                      - ap[j] * psi1[j + 1]
-                     - q * (pp - nn + (c->Nd[kk] - c->Na[kk]) + Qt)
-                     * c->dyw[j];
+                     - q * ct * c->dyw[j];
             diag[j] = am[j] + ap[j] + q * c->dyw[j] * (nn + pp) / Vt
                       - q * dQdpsi * c->dyw[j];
             lo_a[j] = -am[j];
@@ -1738,4 +1763,254 @@ int pvk2d_get_field(pvk2d_ctx* c, int field, double* out, int n) {
         }
     }
     return PVK_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* ABI 7：可动离子迁移                                                  */
+/* ------------------------------------------------------------------ */
+
+static int pvk2d_ion_mask_count(const pvk2d_ctx* c) {
+    int i, m = 0;
+    if (!c || !c->gen) return 0;
+    for (i = 0; i < c->N; ++i) if (c->gen[i]) ++m;
+    return m;
+}
+
+int pvk2d_set_ion_migration(pvk2d_ctx* c, double z,
+                            double D_cm2s, double c0_cm3) {
+    if (!c) return PVK_EINVAL;
+    if (!isfinite(z) || !isfinite(D_cm2s) || !isfinite(c0_cm3))
+        return PVK_EINVAL;
+    if (!c->psi || !c->ion_c) return PVK_EAPI;      /* 须先 set_mesh */
+
+    /* D<=0 或 c0<=0 → 关闭（z=0 合法：纯扩散诊断） */
+    if (!(D_cm2s > 0.0) || !(c0_cm3 > 0.0)) {
+        c->ion_enable = 0;
+        c->ion_z = 0.0;
+        c->ion_D_cm2s = 0.0;
+        c->ion_c0_cm3 = 0.0;
+        memset(c->ion_c, 0, sizeof(double) * (size_t)c->N);
+        c->have_state = 0;
+        c->need_seed = 0;
+        return PVK_OK;
+    }
+    if (pvk2d_ion_mask_count(c) < 1) {
+        pvk2d_seterr(c, "ion region (mesh->gen) is empty");
+        return PVK_EINVAL;
+    }
+
+    c->ion_enable = 1;
+    c->ion_z = z;
+    c->ion_D_cm2s = D_cm2s;
+    c->ion_c0_cm3 = c0_cm3;
+    pvk2d_ion_reset_profile(c);
+    /* 固定电荷变了，旧 ψ 不再对应当前方程；下次 solve 重算平衡态。 */
+    c->have_state = 0;
+    c->need_seed = 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_ion_profile(pvk2d_ctx* c, const double* cvals) {
+    int i;
+    if (!c || !cvals) return PVK_EINVAL;
+    if (!c->ion_enable || !c->ion_c) return PVK_EAPI;
+    for (i = 0; i < c->N; ++i)
+        if (!isfinite(cvals[i]) || cvals[i] < 0.0) return PVK_EINVAL;
+    for (i = 0; i < c->N; ++i)
+        c->ion_c[i] = (c->gen && c->gen[i]) ? cvals[i] : 0.0;
+    return PVK_OK;
+}
+
+int pvk2d_get_ion_profile(pvk2d_ctx* c, double* cvals) {
+    if (!c || !cvals) return PVK_EINVAL;
+    if (!c->ion_enable || !c->ion_c) return PVK_EAPI;
+    memcpy(cvals, c->ion_c, sizeof(double) * (size_t)c->N);
+    return PVK_OK;
+}
+
+/* 离子子系统 y = A x：每行对角 = vol/dt + Σ_out a − Σ_in b；
+ * 边 (r0,r1) 通量 F = a·x_r0 + b·x_r1（SG，b≤0），列和为 vol/dt。 */
+static void pvk2d_ion_matvec(int m, int ne, const int* e0, const int* e1,
+                             const double* ea, const double* eb,
+                             const double* diag, const double* x, double* y) {
+    int k, e;
+    for (k = 0; k < m; ++k) y[k] = diag[k] * x[k];
+    for (e = 0; e < ne; ++e) {
+        y[e0[e]] += eb[e] * x[e1[e]];
+        y[e1[e]] -= ea[e] * x[e0[e]];
+    }
+}
+
+/* 对角预条件 BiCGSTAB（离子矩阵为严格对角占优的 M 矩阵）。
+ * 返回迭代数；<0 表示失败。初值取当前剖面，均匀剖面可 0 步收敛。 */
+static int pvk2d_ion_bicgstab(int m, int ne, const int* e0, const int* e1,
+                              const double* ea, const double* eb,
+                              const double* diag, const double* b, double* x,
+                              int maxit, double tol) {
+    int it, k, ret = -1;
+    double bn = 0.0, rho = 1.0, alpha = 1.0, omega = 1.0;
+    double *buf = (double*)pvk2d_alloc(sizeof(double) * (size_t)m * 8);
+    double *r, *r0, *p, *v, *s, *t, *ph, *sh;
+    if (!buf) return -1;
+    r = buf; r0 = r + m; p = r0 + m; v = p + m;
+    s = v + m; t = s + m; ph = t + m; sh = ph + m;
+
+    for (k = 0; k < m; ++k) {
+        if (!isfinite(b[k])) goto done;
+        bn += b[k] * b[k];
+    }
+    bn = sqrt(bn);
+    if (bn == 0.0) {
+        memset(x, 0, sizeof(double) * (size_t)m);
+        ret = 0;
+        goto done;
+    }
+    pvk2d_ion_matvec(m, ne, e0, e1, ea, eb, diag, x, v);
+    for (k = 0; k < m; ++k) r[k] = b[k] - v[k];
+    if (norm2(r, m) / bn < tol) { ret = 0; goto done; }
+    memcpy(r0, r, sizeof(double) * (size_t)m);
+    memset(p, 0, sizeof(double) * (size_t)m);
+    memset(v, 0, sizeof(double) * (size_t)m);
+
+    for (it = 0; it < maxit; ++it) {
+        double rho1 = dot(r0, r, m);
+        double beta, den, rn;
+        if (!isfinite(rho1) || fabs(rho) < 1e-300) break;
+        if (!isfinite(alpha) || fabs(omega) < 1e-300) break;
+        beta = (rho1 / rho) * (alpha / omega);
+        rho = rho1;
+        for (k = 0; k < m; ++k) p[k] = r[k] + beta * (p[k] - omega * v[k]);
+        for (k = 0; k < m; ++k) ph[k] = p[k] / diag[k];
+        pvk2d_ion_matvec(m, ne, e0, e1, ea, eb, diag, ph, v);
+        den = dot(r0, v, m);
+        if (!isfinite(den) || fabs(den) < 1e-300) break;
+        alpha = rho / den;
+        for (k = 0; k < m; ++k) s[k] = r[k] - alpha * v[k];
+        rn = norm2(s, m);
+        if (!isfinite(rn)) break;
+        if (rn / bn < tol) {
+            for (k = 0; k < m; ++k) x[k] += alpha * ph[k];
+            ret = it + 1;
+            break;
+        }
+        for (k = 0; k < m; ++k) sh[k] = s[k] / diag[k];
+        pvk2d_ion_matvec(m, ne, e0, e1, ea, eb, diag, sh, t);
+        omega = dot(t, s, m) / fmax(dot(t, t, m), 1e-300);
+        if (!isfinite(omega) || fabs(omega) < 1e-300) break;
+        for (k = 0; k < m; ++k) x[k] += alpha * ph[k] + omega * sh[k];
+        for (k = 0; k < m; ++k) r[k] = s[k] - omega * t[k];
+        if (norm2(r, m) / bn < tol) { ret = it + 1; break; }
+    }
+    if (ret < 0) {
+        double rn = norm2(r, m);
+        if (isfinite(rn) && rn / bn < tol) ret = it;
+    }
+done:
+    free(buf);
+    return ret;
+}
+
+int pvk2d_ion_step(pvk2d_ctx* c, double dt_s) {
+    int N, nx, ny, i, j, k, e, m, ne = 0, rc = PVK_OK;
+    int *idx = NULL, *loc = NULL, *e0 = NULL, *e1 = NULL;
+    double *ea = NULL, *eb = NULL, *diag = NULL, *rhs = NULL, *x = NULL;
+    double Vt, D, z;
+    int necap;
+
+    if (!c) return PVK_EINVAL;
+    if (!c->ion_enable || !c->ion_c) return PVK_EINVAL;
+    if (!(dt_s > 0.0) || !isfinite(dt_s)) return PVK_EINVAL;
+    if (!c->have_state || !c->psi) return PVK_EAPI;
+    if (!c->gen || !c->x || !c->y || !c->dxw || !c->dyw) return PVK_EAPI;
+
+    N = c->N; nx = c->nx; ny = c->ny;
+    m = pvk2d_ion_mask_count(c);
+    if (m < 1) return PVK_EAPI;
+    necap = c->nye + c->nxe;
+    Vt = c->Vt; D = c->ion_D_cm2s; z = c->ion_z;
+    if (!(Vt > 0.0) || !(D > 0.0)) return PVK_EAPI;
+
+    idx = (int*)pvk2d_alloc(sizeof(int) * (size_t)m);
+    loc = (int*)pvk2d_alloc(sizeof(int) * (size_t)N);
+    e0 = (int*)pvk2d_alloc(sizeof(int) * (size_t)necap);
+    e1 = (int*)pvk2d_alloc(sizeof(int) * (size_t)necap);
+    ea = (double*)pvk2d_alloc(sizeof(double) * (size_t)necap);
+    eb = (double*)pvk2d_alloc(sizeof(double) * (size_t)necap);
+    diag = (double*)pvk2d_alloc(sizeof(double) * (size_t)m);
+    rhs = (double*)pvk2d_alloc(sizeof(double) * (size_t)m);
+    x = (double*)pvk2d_alloc(sizeof(double) * (size_t)m);
+    if (!idx || !loc || !e0 || !e1 || !ea || !eb || !diag || !rhs || !x) {
+        rc = PVK_EMEM;
+        goto done;
+    }
+
+    for (i = 0; i < N; ++i) loc[i] = -1;
+    {
+        int cnt = 0;
+        for (i = 0; i < N; ++i)
+            if (c->gen[i]) { loc[i] = cnt; idx[cnt] = i; ++cnt; }
+    }
+
+    /* y 向边（面积 dxw[i]、步长 dy） */
+    for (j = 0; j < ny - 1; ++j) {
+        double h = c->y[j + 1] - c->y[j];
+        if (!(h > 0.0)) { rc = PVK_EMATH; goto done; }
+        for (i = 0; i < nx; ++i) {
+            int k0 = j * nx + i, k1 = k0 + nx;
+            double delta, a, b;
+            if (!c->gen[k0] || !c->gen[k1]) continue;
+            delta = z * (c->psi[k1] - c->psi[k0]) / Vt;
+            a = D / h * bern(-delta) * c->dxw[i];
+            b = -D / h * bern(delta) * c->dxw[i];
+            if (!isfinite(a) || !isfinite(b)) { rc = PVK_EMATH; goto done; }
+            e0[ne] = loc[k0]; e1[ne] = loc[k1];
+            ea[ne] = a; eb[ne] = b;
+            ++ne;
+        }
+    }
+    /* x 向边（面积 dyw[j]、步长 dx） */
+    for (j = 0; j < ny; ++j) {
+        for (i = 0; i < nx - 1; ++i) {
+            int k0 = j * nx + i, k1 = k0 + 1;
+            double h = c->x[i + 1] - c->x[i];
+            double delta, a, b;
+            if (!c->gen[k0] || !c->gen[k1]) continue;
+            if (!(h > 0.0)) { rc = PVK_EMATH; goto done; }
+            delta = z * (c->psi[k1] - c->psi[k0]) / Vt;
+            a = D / h * bern(-delta) * c->dyw[j];
+            b = -D / h * bern(delta) * c->dyw[j];
+            if (!isfinite(a) || !isfinite(b)) { rc = PVK_EMATH; goto done; }
+            e0[ne] = loc[k0]; e1[ne] = loc[k1];
+            ea[ne] = a; eb[ne] = b;
+            ++ne;
+        }
+    }
+
+    for (k = 0; k < m; ++k) {
+        double vol = c->vol[idx[k]];
+        if (!(vol > 0.0)) { rc = PVK_EMATH; goto done; }
+        diag[k] = vol / dt_s;
+        rhs[k] = diag[k] * c->ion_c[idx[k]];
+        x[k] = c->ion_c[idx[k]];
+    }
+    for (e = 0; e < ne; ++e) {
+        diag[e0[e]] += ea[e];
+        diag[e1[e]] -= eb[e];
+    }
+
+    if (pvk2d_ion_bicgstab(m, ne, e0, e1, ea, eb, diag, rhs, x,
+                           2000, 1e-14) < 0) {
+        pvk2d_seterr(c, "ion step linear solve failed");
+        rc = PVK_EMATH;
+        goto done;
+    }
+    for (k = 0; k < m; ++k) {
+        if (!isfinite(x[k])) { rc = PVK_EMATH; goto done; }
+        c->ion_c[idx[k]] = x[k] > 0.0 ? x[k] : 0.0;
+    }
+
+done:
+    free(idx); free(loc); free(e0); free(e1);
+    free(ea); free(eb); free(diag); free(rhs); free(x);
+    return rc;
 }
