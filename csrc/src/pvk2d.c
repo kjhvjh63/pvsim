@@ -71,6 +71,14 @@ struct pvk2d_ctx {
     double ion_c0_cm3;         /* 初始浓度 cm^-3 */
     double *ion_c;             /* [N]，掩码外恒 0 */
 
+    /* Phase 2a：初值模式/状态注入（默认 0，opt-in） */
+    int init_mode;             /* 0=第 0 列 1D（默认） */
+    int poisson_only;          /* 1=载流子冻结的 Poisson 预解（内部用） */
+    double *Yn_frz, *Zp_frz;   /* [N] 预解期间冻结的载流子 */
+
+    /* Phase 2b：节点 active 掩码（NULL=全部 active，默认） */
+    unsigned char *active;
+
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
 
@@ -149,6 +157,8 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->augn); F(c->augp);
     F(c->traps); F(c->trap_idx);
     F(c->ion_c);
+    F(c->Yn_frz); F(c->Zp_frz);
+    F(c->active);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -412,6 +422,9 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
     c->Zp_bak = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->G = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
     c->ion_c = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->Yn_frz = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->Zp_frz = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
+    c->poisson_only = 0;
     c->srow = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->rhs = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->du = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
@@ -425,7 +438,8 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
     c->w5 = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     c->w6 = (double*)pvk2d_alloc(sizeof(double) * (size_t)(3 * N));
     if (!c->psi || !c->Yn || !c->Zp || !c->psi_bak || !c->Yn_bak || !c->Zp_bak ||
-        !c->G || !c->ion_c || !c->srow || !c->rhs || !c->du || !c->du2 || !c->rtmp || !c->rbuf ||
+        !c->G || !c->ion_c || !c->Yn_frz || !c->Zp_frz ||
+        !c->srow || !c->rhs || !c->du || !c->du2 || !c->rtmp || !c->rbuf ||
         !c->w1 || !c->w2 || !c->w3 || !c->w4 || !c->w5 || !c->w6)
         return PVK_EMEM;
 
@@ -528,9 +542,11 @@ static void jadd(pvk2d_ctx* c, int row, int col, double v) {
         fprintf(stderr, "[pvk2d] jadd miss row=%d col=%d\n", row, col);
 }
 
-/* 行是否是约束行（钉扎/局部平衡），正常物理项不再进入 */
+/* 行是否是约束行（钉扎/局部平衡/inactive），正常物理项不再进入 */
 static int row_is_cons(const pvk2d_ctx* c, int blk, int i) {
+    if (c->active && !c->active[i]) return 1;   /* Phase 2b */
     if (blk == 0) return c->pin_psi && c->pin_psi[i];
+    if (c->poisson_only) return 1;   /* Phase 2a：载流子行全部冻结 */
     if (blk == 1) return (c->pin_yn && c->pin_yn[i]) || (c->slave_n && c->slave_n[i]);
     return (c->pin_zp && c->pin_zp[i]) || (c->slave_p && c->slave_p[i]);
 }
@@ -630,6 +646,18 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
     pvk2d_compute_edges(c, psi);
 
     for (i = 0; i < N; ++i) {
+        if (c->active && !c->active[i]) {
+            /* Phase 2b：inactive 节点三行都是固定约束 */
+            R[i] = psi[i] - c->psi_neu[i];
+            R[N + i] = Yn[i] - 1.0;
+            R[2 * N + i] = Zp[i] - 1.0;
+            if (with_jac) {
+                jadd(c, i, i, 1.0);
+                jadd(c, N + i, N + i, 1.0);
+                jadd(c, 2 * N + i, 2 * N + i, 1.0);
+            }
+            continue;
+        }
         double ni = c->ni[i];
         double Y = Yn[i], Z = Zp[i];
         double n = ni * Y, p = ni * Z;
@@ -685,7 +713,9 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             double cterm = ni * Z - ni * Y + (c->Nd[i] - c->Na[i]) + Qtrap;
             if (c->ion_enable && c->ion_c) cterm += c->ion_z * c->ion_c[i];
             R[i] = -q * cterm * c->vol[i];
-            if (with_jac) {
+            if (with_jac && !c->poisson_only) {
+                /* Poisson 预解时载流子列被 identity 约束（du=0），
+                 * 这些耦合只会污染行缩放，直接略去。 */
                 jadd(c, i, N + i,
                      (q * ni - q * dQdn * ni) * c->vol[i]);
                 jadd(c, i, 2 * N + i,
@@ -711,7 +741,10 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
     for (e = 0; e < c->nye + c->nxe; ++e) {
         pvk2d_edge* ed = (e < c->nye) ? &c->ye[e] : &c->xe[e - c->nye];
         int k0 = ed->k0, k1 = ed->k1;
-        double dpsi = psi[k0] - psi[k1];
+        double dpsi;
+        /* Phase 2b：任一端 inactive 的边完全不装配（零通量） */
+        if (c->active && (!c->active[k0] || !c->active[k1])) continue;
+        dpsi = psi[k0] - psi[k1];
         double Jn = ed->cn * Yn[k1] - ed->an * Yn[k0];
         double Jp = ed->bp * Zp[k0] - ed->ap * Zp[k1];
         int c0 = row_is_cons(c, 0, k0), c1 = row_is_cons(c, 0, k1);
@@ -746,10 +779,12 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         }
     }
 
-    /* 顶面有限表面复合（Robin / 势垒限制） */
-    if (c->surf && c->p0s && c->top_srv > 0) {
+    /* 顶面有限表面复合（Robin / 势垒限制）；
+     * Poisson 预解期间载流子行是冻结约束，跳过表面项。 */
+    if (!c->poisson_only && c->surf && c->p0s && c->top_srv > 0) {
         for (i = 0; i < N; ++i) {
             double g = 1.0, dgzp = 0.0;
+            if (c->active && !c->active[i]) continue;
             if (!c->surf[i]) continue;
             if (c->contact_model == 1 && c->top_srv_xref > 0 &&
                 c->top_srv_exp > 0) {
@@ -768,9 +803,10 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                      * (g * c->ni[i] + (c->ni[i] * Zp[i] - c->p0s[i]) * dgzp));
         }
     }
-    if (c->surf_e && c->n0s && c->top_srv > 0) {
+    if (!c->poisson_only && c->surf_e && c->n0s && c->top_srv > 0) {
         for (i = 0; i < N; ++i) {
             double g = 1.0, dgyn = 0.0;
+            if (c->active && !c->active[i]) continue;
             if (!c->surf_e[i]) continue;
             if (c->contact_model == 1 && c->top_srv_xref > 0 &&
                 c->top_srv_exp > 0) {
@@ -792,10 +828,21 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
 
     /* 约束行 */
     for (i = 0; i < N; ++i) {
+        if (c->active && !c->active[i]) continue;   /* 已在节点循环固定 */
         if (c->pin_psi && c->pin_psi[i]) {
             double pin = c->psi_neu[i] + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
             R[i] = psi[i] - pin;
             if (with_jac) jadd(c, i, i, 1.0);
+        }
+        if (c->poisson_only) {
+            /* Phase 2a：Poisson 预解期间 Yn/Zp 固定为冻结值 */
+            R[N + i] = Yn[i] - c->Yn_frz[i];
+            R[2 * N + i] = Zp[i] - c->Zp_frz[i];
+            if (with_jac) {
+                jadd(c, N + i, N + i, 1.0);
+                jadd(c, 2 * N + i, 2 * N + i, 1.0);
+            }
+            continue;
         }
         if (c->pin_yn && c->pin_yn[i]) {
             R[N + i] = Yn[i] - c->yn_pin[i];
@@ -1153,12 +1200,14 @@ static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
                              double* Yn, double* Zp) {
     int i, N = c->N;
     for (i = 0; i < N; ++i) {
+        if (c->active && !c->active[i]) continue;   /* inactive 忽略 pin */
         if (c->pin_psi && c->pin_psi[i])
             psi[i] = c->psi_neu[i] + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
         if (c->pin_yn && c->pin_yn[i]) Yn[i] = c->yn_pin[i];
         if (c->pin_zp && c->pin_zp[i]) Zp[i] = c->zp_pin[i];
     }
     for (i = 0; i < N; ++i) {
+        if (c->active && !c->active[i]) continue;
         if (c->slave_p && c->slave_p[i]) {
             Yn[i] = fmax(Yn[i], 1e-300);
             Zp[i] = 1.0 / Yn[i];
@@ -1170,9 +1219,67 @@ static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
     }
 }
 
+/* Phase 2b：inactive 节点固定在 ψ=psi_neu、Yn=Zp=1（与 identity 行一致）。 */
+static void pvk2d_init_inactive(pvk2d_ctx* c) {
+    int i;
+    if (!c->active) return;
+    for (i = 0; i < c->N; ++i) {
+        if (c->active[i]) continue;
+        c->psi[i] = c->psi_neu[i];
+        c->Yn[i] = 1.0;
+        c->Zp[i] = 1.0;
+    }
+}
+
 /* ------------------------------------------------------------------ */
-/* 平衡初值（沿深度 1D Boltzmann-Poisson）                             */
+/* 平衡初值（沿深度 1D Boltzmann-Poisson / Phase 2a 逐节点中性）       */
 /* ------------------------------------------------------------------ */
+
+static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
+                        double* psi, double* Yn, double* Zp,
+                        int maxit, double tol, double* res_out, int* it_out);
+
+/* Phase 2a 模式 1/2：逐节点局部电中性 + 平衡 QFL。
+ * ψ_i = psi_neu[i]（由调用方按逐节点 Nd/Na/ni 预先算好），
+ * 载流子取 n=ni·exp(a)、p=ni·exp(−a)，a=(ψ+u_off)/Vt，
+ * 即 n−p+Nd−Na=0。模式 2 追加一次载流子冻结的 2D Poisson 预解，
+ * 让 air/介质区的 ψ 在横向结上先松弛到 Poisson 一致。 */
+static int pvk2d_compute_equilibrium_neutral(pvk2d_ctx* c) {
+    int i, N = c->N;
+    double Vt = c->Vt;
+    if (!c->psi || !c->Yn || !c->Zp) return PVK_EAPI;
+    for (i = 0; i < N; ++i) {
+        double arg = clampd((c->psi_neu[i] + c->u_off[i]) / Vt,
+                            -700.0, 700.0);
+        c->psi[i] = c->psi_neu[i];
+        c->Yn[i] = exp(arg);
+        c->Zp[i] = exp(-arg);
+    }
+    pvk2d_apply_pins(c, 0.0, c->psi, c->Yn, c->Zp);
+    pvk2d_init_inactive(c);
+    if (c->init_mode >= PVK2D_INIT_NEUTRAL_POISSON &&
+        c->Yn_frz && c->Zp_frz) {
+        /* 冻结载流子的 2D Poisson 预解：只让 ψ 在横向结/介质区松弛，
+         * 载流子保持中性初值（Gummel 刷新会放大高掺杂节点的电荷，
+         * 实测不稳定，见 docs/2d-abi-phase2.md §5）。 */
+        int it = 0;
+        double res = INFINITY;
+        memcpy(c->Yn_frz, c->Yn, sizeof(double) * (size_t)N);
+        memcpy(c->Zp_frz, c->Zp, sizeof(double) * (size_t)N);
+        c->poisson_only = 1;
+        pvk2d_newton(c, 0.0, c->G, c->psi, c->Yn, c->Zp, 30, 1e-10,
+                     &res, &it);
+        c->poisson_only = 0;
+        if (getenv("PVK2D_DEBUG"))
+            fprintf(stderr, "[pvk2d] neutral+poisson pre-solve it=%d res=%.2e\n",
+                    it, res);
+        pvk2d_apply_pins(c, 0.0, c->psi, c->Yn, c->Zp);
+        pvk2d_init_inactive(c);
+    }
+    c->have_state = 1;
+    c->need_seed = 1;
+    return PVK_OK;
+}
 
 static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
     int ny = c->ny, nx = c->nx, n = c->N, i, j, it, lo;
@@ -1180,6 +1287,8 @@ static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
     double *psi1, *am, *ap, *res, *du, *lo_a, *diag, *up_a;
     int iL = c->iL, iR = c->iR;
 
+    if (c->init_mode != PVK2D_INIT_COLUMN1D)
+        return pvk2d_compute_equilibrium_neutral(c);
     if (!c->psi) return PVK_EAPI;
     psi1 = (double*)pvk2d_alloc(sizeof(double) * (size_t)ny);
     res = (double*)pvk2d_alloc(sizeof(double) * (size_t)ny);
@@ -1281,6 +1390,7 @@ static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
         }
     }
     pvk2d_apply_pins(c, 0.0, c->psi, c->Yn, c->Zp);
+    pvk2d_init_inactive(c);
     c->have_state = 1;
     c->need_seed = 1;
 
@@ -1363,9 +1473,10 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
                 c->val[p] /= c->srow[r];
         }
         base = 0.0;
+        int rw0 = 0;
         for (r = 0; r < c->n3; ++r) {
             double v = fabs(c->rhs[r]);
-            if (v > base) base = v;
+            if (v > base) { base = v; rw0 = r; }
         }
         pvk2d_ilu0(c);
         lin_ok = pvk2d_bicgstab(c, c->rhs, c->du, 800, 1e-12, 0);
@@ -1441,14 +1552,19 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
         }
         if (getenv("PVK2D_DEBUG")) {
             double mp = 0.0, my = 0.0, mz = 0.0;
+            int ip = 0, iy = 0, iz = 0;
             for (i = 0; i < N; ++i) {
-                if (fabs(c->du[i]) > mp) mp = fabs(c->du[i]);
-                if (fabs(c->du[N + i]) > my) my = fabs(c->du[N + i]);
-                if (fabs(c->du[2 * N + i]) > mz) mz = fabs(c->du[2 * N + i]);
+                if (fabs(c->du[i]) > mp) { mp = fabs(c->du[i]); ip = i; }
+                if (fabs(c->du[N + i]) > my) { my = fabs(c->du[N + i]); iy = i; }
+                if (fabs(c->du[2 * N + i]) > mz) { mz = fabs(c->du[2 * N + i]); iz = i; }
             }
-            fprintf(stderr, "[pvk2d] it=%d base=%.2e V=%.3f du: |dpsi|=%.2e "
-                    "Vt|dlnY|=%.2e Vt|dlnZ|=%.2e\n", it, base, V,
-                    mp, c->Vt * my, c->Vt * mz);
+            fprintf(stderr, "[pvk2d] it=%d base=%.2e (blk=%d j=%d i=%d) V=%.3f "
+                    "du: |dpsi|=%.2e Vt|dlnY|=%.2e Vt|dlnZ|=%.2e "
+                    "(psi %d,%d; Y %d,%d; Z %d,%d)\n",
+                    it, base, rw0 / c->N, (rw0 % c->N) / c->nx,
+                    (rw0 % c->N) % c->nx, V, mp, c->Vt * my, c->Vt * mz,
+                    ip / c->nx, ip % c->nx, iy / c->nx, iy % c->nx,
+                    iz / c->nx, iz % c->nx);
         }
         /* 保留未裁剪方向：逐分量裁剪失败时改沿该方向整体缩放 */
         memcpy(c->du2, c->du, sizeof(double) * (size_t)c->n3);
@@ -1586,6 +1702,8 @@ static double pvk2d_current(pvk2d_ctx* c) {
         for (e = 0; e < c->nye; ++e) {
             pvk2d_edge* ed = &c->ye[e];
             int j0 = ed->k0 / nx;
+            if (c->active && (!c->active[ed->k0] || !c->active[ed->k1]))
+                continue;
             if (j0 < c->iL || j0 >= c->iR) continue;
             {
                 double Jn = ed->cn * c->Yn[ed->k1] - ed->an * c->Yn[ed->k0];
@@ -1605,6 +1723,22 @@ static double pvk2d_current(pvk2d_ctx* c) {
 /* ------------------------------------------------------------------ */
 
 int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
+
+unsigned pvk2d_capabilities(void) {
+    return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
+                      PVK2D_CAP_ACTIVE);
+}
+
+int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
+    if (!c) return PVK_EINVAL;
+    if (mode != PVK2D_INIT_COLUMN1D && mode != PVK2D_INIT_NEUTRAL &&
+        mode != PVK2D_INIT_NEUTRAL_POISSON)
+        return PVK_EINVAL;
+    c->init_mode = mode;
+    c->have_state = 0;
+    c->need_seed = 0;
+    return PVK_OK;
+}
 
 pvk2d_ctx* pvk2d_create(void) {
     pvk2d_ctx* c = (pvk2d_ctx*)pvk2d_alloc(sizeof(pvk2d_ctx));
@@ -1740,6 +1874,48 @@ int pvk2d_get_state(pvk2d_ctx* c, double* psi, double* Yn, double* Zp) {
     if (psi) memcpy(psi, c->psi, sizeof(double) * (size_t)c->N);
     if (Yn) memcpy(Yn, c->Yn, sizeof(double) * (size_t)c->N);
     if (Zp) memcpy(Zp, c->Zp, sizeof(double) * (size_t)c->N);
+    return PVK_OK;
+}
+
+int pvk2d_set_state(pvk2d_ctx* c,
+                    const double* psi, const double* Yn, const double* Zp) {
+    int i;
+    if (!c || !c->psi || !c->Yn || !c->Zp) return PVK_EAPI;
+    if (!psi && !Yn && !Zp) return PVK_EINVAL;
+    for (i = 0; i < c->N; ++i) {
+        if (psi && !isfinite(psi[i])) return PVK_EINVAL;
+        if (Yn && (!isfinite(Yn[i]) || !(Yn[i] > 0.0))) return PVK_EINVAL;
+        if (Zp && (!isfinite(Zp[i]) || !(Zp[i] > 0.0))) return PVK_EINVAL;
+    }
+    if (psi) memcpy(c->psi, psi, sizeof(double) * (size_t)c->N);
+    if (Yn) memcpy(c->Yn, Yn, sizeof(double) * (size_t)c->N);
+    if (Zp) memcpy(c->Zp, Zp, sizeof(double) * (size_t)c->N);
+    pvk2d_apply_pins(c, 0.0, c->psi, c->Yn, c->Zp);
+    pvk2d_init_inactive(c);
+    c->have_state = 1;
+    c->need_seed = 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_active(pvk2d_ctx* c, const unsigned char* active) {
+    int i, na = 0;
+    if (!c || !c->psi) return PVK_EAPI;       /* 须先 set_mesh */
+    if (active) {
+        for (i = 0; i < c->N; ++i) na += active[i] ? 1 : 0;
+        if (na < 1) {
+            pvk2d_seterr(c, "active mask disables all nodes");
+            return PVK_EINVAL;
+        }
+    }
+    free(c->active);
+    c->active = NULL;
+    if (active) {
+        c->active = (unsigned char*)pvk2d_alloc((size_t)c->N);
+        if (!c->active) return PVK_EMEM;
+        for (i = 0; i < c->N; ++i) c->active[i] = active[i] ? 1 : 0;
+    }
+    c->have_state = 0;
+    c->need_seed = 0;
     return PVK_OK;
 }
 

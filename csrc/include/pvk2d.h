@@ -186,6 +186,41 @@ PVK_API int pvk2d_solve(pvk2d_ctx* ctx, double V, pvk2d_info* info);
 PVK_API int pvk2d_get_state(pvk2d_ctx* ctx, double* psi, double* Yn, double* Zp);
 PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 
+/* ------------------------------------------------------------------ */
+/* Phase 2a 加法接口（ABI 7 内追加符号；默认路径语义不变）               */
+/* ------------------------------------------------------------------ */
+
+/* 能力位掩码： */
+#define PVK2D_CAP_INIT_MODE  (1u << 0)   /* pvk2d_set_init_mode 可用 */
+#define PVK2D_CAP_SET_STATE  (1u << 1)   /* pvk2d_set_state 可用 */
+#define PVK2D_CAP_ACTIVE     (1u << 2)   /* pvk2d_set_active 可用 */
+
+/* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
+ *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
+ *   1 = 逐节点局部电中性 ψ + 平衡 QFL（横向结一步成形）
+ *   2 = 模式 1 + 冻结载流子 2D Poisson 预解（介质区电位松弛） */
+enum pvk2d_init_mode {
+    PVK2D_INIT_COLUMN1D        = 0,
+    PVK2D_INIT_NEUTRAL         = 1,
+    PVK2D_INIT_NEUTRAL_POISSON = 2
+};
+
+PVK_API unsigned pvk2d_capabilities(void);
+PVK_API int pvk2d_set_init_mode(pvk2d_ctx* ctx, int mode);
+
+/* 节点 active 掩码（长度 nx*ny，1=参与方程；NULL=全部 active，默认）。
+ * inactive 节点三行固定为 ψ=psi_neu、Yn=Zp=1；任一端 inactive 的
+ * 边/表面项/电流积分全部跳过（零通量）。inactive 节点上的 pin 被忽略。
+ * 须在 set_mesh 之后调用；调用后状态失效，下次 equilibrium/solve 重建。 */
+PVK_API int pvk2d_set_active(pvk2d_ctx* ctx, const unsigned char* active);
+
+/* 直接注入状态（psi/Yn/Zp 长度 nx*ny，索引 j*nx+i）。
+ * 数组可传 NULL 表示保持该场不变；非 NULL 时要求有限（Yn/Zp 还须 >0）。
+ * 注入后按 V=0 重新施加 pin/slave 约束，并置 have_state=1。 */
+PVK_API int pvk2d_set_state(pvk2d_ctx* ctx,
+                            const double* psi, const double* Yn,
+                            const double* Zp);
+
 #ifdef __cplusplus
 }
 #endif
