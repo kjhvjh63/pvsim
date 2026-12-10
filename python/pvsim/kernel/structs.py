@@ -37,6 +37,19 @@ class Layer(ct.Structure):
         ("is_contact",     CInt),
         ("is_gen",         CInt),
         ("b_rad_cm3_s",    CDouble),   # 辐射复合系数 B（cm^3/s），0=关闭
+        ("srv_cm_s",       CDouble),   # 端面表面复合速度（cm/s），0=无限
+        ("augn_cm6_s",     CDouble),   # Auger 电子系数（cm^6/s），0=关闭
+        ("augp_cm6_s",     CDouble),   # Auger 空穴系数（cm^6/s），0=关闭
+        ("defect_ngrid",   CInt),
+        ("defect_log_n",   PPDouble),
+        ("defect_log_p",   PPDouble),
+        ("defect_log_t",   PPDouble),
+        ("trap_kind",      CInt),
+        ("trap_Nt_cm3",    CDouble),
+        ("trap_Et_eV",     CDouble),
+        ("trap_sig_n_cm2", CDouble),
+        ("trap_sig_p_cm2", CDouble),
+        ("trap_degen",     CDouble),
     ]
 
     def __repr__(self):
@@ -52,6 +65,15 @@ class Device(ct.Structure):
         ("T_K",               CDouble),
         ("nodes",             CInt),
         ("interface_refine",  CDouble),
+        ("conmob",            CInt),
+        ("nref_n_cm3",        CDouble),
+        ("nref_p_cm3",        CDouble),
+        ("alpha_n",           CDouble),
+        ("alpha_p",           CDouble),
+        ("mu_max_n_cm2Vs",    CDouble),
+        ("mu_max_p_cm2Vs",    CDouble),
+        ("auger",             CInt),
+        ("trap_charge",       CInt),
     ]
 
 
@@ -152,7 +174,7 @@ def layer_from_spec(spec: "LayerSpec") -> Layer:  # type: ignore[name-defined]
         tau_p = spec.taup_s
     # 注意：ctypes 里 char* 指向的字符串不能在 Layer 对象构造后释放，
     # 所以这里把 .name / .material 保持为 bytes 生命周期和 Layer 对象绑定
-    return Layer(
+    obj = Layer(
         name=spec.name.encode("utf-8") if spec.name else None,
         material=(spec.material.encode("utf-8") if spec.material else None),
         thick_nm=spec.thick_nm,
@@ -170,7 +192,34 @@ def layer_from_spec(spec: "LayerSpec") -> Layer:  # type: ignore[name-defined]
         is_contact=1 if spec.is_contact else 0,
         is_gen=1 if spec.is_gen else 0,
         b_rad_cm3_s=float(getattr(spec, "b_rad_cm3_s", 0.0) or 0.0),
+        srv_cm_s=float(getattr(spec, "srv_cm_s", 0.0) or 0.0),
+        augn_cm6_s=float(getattr(spec, "augn_cm6s", 0.0) or 0.0),
+        augp_cm6_s=float(getattr(spec, "augp_cm6s", 0.0) or 0.0),
+        defect_ngrid=0,
+        defect_log_n=ct.cast(None, PPDouble),
+        defect_log_p=ct.cast(None, PPDouble),
+        defect_log_t=ct.cast(None, PPDouble),
+        trap_kind=int(getattr(spec, "trap_kind", 0) or 0),
+        trap_Nt_cm3=float(getattr(spec, "trap_Nt_cm3", 0.0) or 0.0),
+        trap_Et_eV=float(getattr(spec, "trap_Et_eV", 0.0) or 0.0),
+        trap_sig_n_cm2=float(getattr(spec, "trap_sig_n_cm2", 1e-15) or 1e-15),
+        trap_sig_p_cm2=float(getattr(spec, "trap_sig_p_cm2", 1e-15) or 1e-15),
+        trap_degen=float(getattr(spec, "trap_degen", 1.0) or 1.0),
     )
+    tbl = getattr(spec, "defect_table", None)
+    if tbl:
+        import numpy as np
+        ln = np.ascontiguousarray(tbl["log_n"], dtype=float)
+        lp = np.ascontiguousarray(tbl["log_p"], dtype=float)
+        lt = np.ascontiguousarray(tbl["logT"], dtype=float).reshape(-1)
+        ng = int(ln.size)
+        if ng >= 2 and lp.size == ng and lt.size == ng * ng:
+            obj.defect_ngrid = ng
+            obj.defect_log_n = ln.ctypes.data_as(PPDouble)
+            obj.defect_log_p = lp.ctypes.data_as(PPDouble)
+            obj.defect_log_t = lt.ctypes.data_as(PPDouble)
+            obj._defect_arrays = (ln, lp, lt)
+    return obj
 
 
 def device_from_spec(spec: "DeviceSpec") -> tuple[Device, list[Layer]]:  # type: ignore[name-defined]
@@ -186,6 +235,17 @@ def device_from_spec(spec: "DeviceSpec") -> tuple[Device, list[Layer]]:  # type:
         T_K=spec.T_K,
         nodes=spec.nodes,
         interface_refine=spec.interface_refine,
+        conmob=1 if getattr(spec, "conmob", False) else 0,
+        nref_n_cm3=float(getattr(spec, "nref_n_cm3", 3e17) or 3e17),
+        nref_p_cm3=float(getattr(spec, "nref_p_cm3", 3e17) or 3e17),
+        alpha_n=float(getattr(spec, "alpha_n", 1.0) or 1.0),
+        alpha_p=float(getattr(spec, "alpha_p", 1.0) or 1.0),
+        mu_max_n_cm2Vs=float(
+            getattr(spec, "mu_max_n_cm2Vs", 50.0) or 50.0),
+        mu_max_p_cm2Vs=float(
+            getattr(spec, "mu_max_p_cm2Vs", 50.0) or 50.0),
+        auger=1 if getattr(spec, "auger", False) else 0,
+        trap_charge=1 if getattr(spec, "trap_charge", False) else 0,
     )
     return dev, layers
 

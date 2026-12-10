@@ -1414,6 +1414,9 @@ static double residual_max_scaled(pvk2d_ctx* c, const double* R) {
     return m;
 }
 
+/* conmob：经验载流子密度增强（不是 Atlas CONMOB 复刻）。
+ * Atlas CONMOB 是 Si/GaAs 的掺杂-迁移率查表（随掺杂降低）；
+ * 默认 mu_max=50/nref=3e17/alpha=1 是 HQ041 标定值，不是材料表。 */
 static double pvk2d_conmob_mu(double mu0, double N, double nref,
                               double alpha, double mu_max) {
     if (!(mu0 > 0.0)) return mu0;

@@ -313,7 +313,7 @@ check("Atlas deck 无致命问题", not atlas_spec.validate_notes()[0],
 
 model_msgs = []
 DeckCompiler(log=model_msgs.append).compile_text("models srh auger\n" + MINIMAL)
-check("auger 提示未实现", any("auger" in m for m in model_msgs),
+check("auger 已支持（无未实现提示）", not any("auger" in m for m in model_msgs),
       str(model_msgs))
 
 save_msgs = []

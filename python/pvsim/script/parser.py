@@ -57,6 +57,8 @@ _PARAM_KEYS: Dict[str, str] = {
     "taun": "taun_s", "taup": "taup_s",
     "nd": "Nd_cm3", "na": "Na_cm3",
     "copt": "b_rad_cm3_s",
+    "augn": "augn_cm6s", "augp": "augp_cm6s",
+    "srv": "srv_cm_s",
 }
 
 ValueMap = Dict[str, Any]     # key → Token | List[Token]

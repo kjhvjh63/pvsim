@@ -205,7 +205,17 @@ class LayerSpec:
     is_contact:              bool      = False # 是否是电极层（边界条件挂载点）
     is_gen:                  bool      = True  # 是否参与光吸收计算
     defects:                 Tuple[DefectSpec, ...] = ()  # bulk SRH 陷阱（可空）
+    defect_table:            Optional[dict] = None  # P1-3 DOS 表（log_n/log_p/log_t）
     b_rad_cm3_s:             float     = 0.0   # 辐射复合系数 B（cm^3/s），0=关闭
+    srv_cm_s:                float     = 0.0   # 端面表面复合速度（cm/s），0=无限
+    augn_cm6s:               float     = 0.0   # Auger 电子系数（cm^6/s），0=关闭
+    augp_cm6s:               float     = 0.0   # Auger 空穴系数（cm^6/s），0=关闭
+    trap_kind:               int       = 0     # 0=acceptor, 1=donor（ABI 6）
+    trap_Nt_cm3:             float     = 0.0
+    trap_Et_eV:              float     = 0.0   # 相对 Ev
+    trap_sig_n_cm2:          float     = 1e-15
+    trap_sig_p_cm2:          float     = 1e-15
+    trap_degen:              float     = 1.0
 
     def __post_init__(self):
         # 接受 list / 任意 Iterable → tuple，保证 frozen 语义与可哈希
@@ -263,6 +273,8 @@ class LayerSpec:
             notes.append(f"{prefix}: doping must be >= 0")
         if self.b_rad_cm3_s < 0:
             notes.append(f"{prefix}: b_rad_cm3_s={self.b_rad_cm3_s} must be >= 0")
+        if self.augn_cm6s < 0 or self.augp_cm6s < 0:
+            notes.append(f"{prefix}: augn/augp must be >= 0")
         for j, d in enumerate(self.defects):
             notes.extend(d.validate(j, Eg_eV=self.Eg_eV))
         return notes
@@ -292,6 +304,15 @@ class DeviceSpec:
     T_K:                    float         = 300.0
     nodes:                  int           = 101      # 目标网格点数（实际可能因加密而略多）
     interface_refine:       float         = 1.0      # 界面加密比例；0=关闭（仅作粗网格预览，接触层无法解析）
+    conmob:                 bool          = False    # 浓度依赖迁移率（默认关，仅最小 Eg 吸收层）
+    nref_n_cm3:             float         = 3e17
+    nref_p_cm3:             float         = 3e17
+    alpha_n:                float         = 1.0
+    alpha_p:                float         = 1.0
+    mu_max_n_cm2Vs:         float         = 50.0
+    mu_max_p_cm2Vs:         float         = 50.0
+    auger:                  bool          = False    # Auger 复合（默认关；逐层系数见 LayerSpec）
+    trap_charge:            bool          = False    # 单能级陷阱占据/电荷/复合（默认关）
 
     def __post_init__(self):
         # 接受 list / 任意 Iterable → 转为 tuple 保证 frozen 安全

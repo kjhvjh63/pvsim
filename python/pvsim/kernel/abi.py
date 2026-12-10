@@ -17,7 +17,7 @@ from typing import Optional, Union
 from . import structs as st
 
 
-PVK_ABI_VERSION = 1  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
+PVK_ABI_VERSION = 7  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
 ERROR_CODES = {
     0: "PVK_OK",
     1: "PVK_EINVAL",
@@ -104,6 +104,119 @@ def bind_signatures(lib: ct.CDLL) -> None:
 
     lib.pvk_last_error.argtypes  = [ct.c_void_p, ct.c_char_p, ct.c_int]
     lib.pvk_last_error.restype   = ct.c_int
+    # pvk_export_model：ABI 兼容新增，旧 DLL 可以没有
+    try:
+        _export = lib.pvk_export_model
+    except AttributeError:
+        _export = None
+    if _export is not None:
+        _export.argtypes = [
+            ct.c_void_p, ct.c_int,
+            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+            ct.POINTER(ct.c_int), ct.POINTER(ct.c_double)]
+        _export.restype = ct.c_int
+
+    # ABI 7-lite：固定界面 sheet，旧 DLL 可以没有
+    try:
+        _sheet = lib.pvk_set_iface_sheet
+    except AttributeError:
+        _sheet = None
+    if _sheet is not None:
+        _sheet.argtypes = [ct.c_void_p, ct.c_int, ct.c_double]
+        _sheet.restype = ct.c_int
+
+    # ABI 7：界面态占据自洽
+    try:
+        _itrap = lib.pvk_set_iface_trap
+    except AttributeError:
+        _itrap = None
+    if _itrap is not None:
+        _itrap.argtypes = [ct.c_void_p, ct.c_int, ct.c_double, ct.c_double,
+                           ct.c_int, ct.c_double, ct.c_double, ct.c_double]
+        _itrap.restype = ct.c_int
+
+    # ABI 7 补充：界面陷阱侧别，旧 DLL 可以没有
+    try:
+        _itrap_side = lib.pvk_set_iface_trap_side
+    except AttributeError:
+        _itrap_side = None
+    if _itrap_side is not None:
+        _itrap_side.argtypes = [ct.c_void_p, ct.c_int, ct.c_double,
+                                ct.c_double, ct.c_int, ct.c_double,
+                                ct.c_double, ct.c_double, ct.c_int]
+        _itrap_side.restype = ct.c_int
+
+    try:
+        _itrap_mode = lib.pvk_set_iface_trap_mode
+    except AttributeError:
+        _itrap_mode = None
+    if _itrap_mode is not None:
+        _itrap_mode.argtypes = [ct.c_void_p, ct.c_int]
+        _itrap_mode.restype = ct.c_int
+
+    # ABI 7：体陷阱薄层
+    try:
+        _bslab = lib.pvk_set_bulk_trap_slab
+    except AttributeError:
+        _bslab = None
+    try:
+        _bslab_mode = lib.pvk_set_bulk_trap_slab_mode
+    except AttributeError:
+        _bslab_mode = None
+    if _bslab_mode is not None:
+        _bslab_mode.argtypes = [ct.c_void_p, ct.c_int]
+        _bslab_mode.restype = ct.c_int
+    if _bslab is not None:
+        _bslab.argtypes = [ct.c_void_p, ct.c_int, ct.c_double, ct.c_double,
+                           ct.c_double, ct.c_int, ct.c_double, ct.c_double,
+                           ct.c_double]
+        _bslab.restype = ct.c_int
+
+    # 接触模型（ABI 兼容新增）
+    try:
+        _cmode = lib.pvk_set_contact_mode
+    except AttributeError:
+        _cmode = None
+    if _cmode is not None:
+        _cmode.argtypes = [ct.c_void_p, ct.c_int]
+        _cmode.restype = ct.c_int
+
+    # ABI 7：可动离子迁移（旧 DLL 可以没有）
+    try:
+        _ionset = lib.pvk_set_ion_migration
+    except AttributeError:
+        _ionset = None
+    if _ionset is not None:
+        _ionset.argtypes = [ct.c_void_p, ct.c_int, ct.c_double,
+                            ct.c_double, ct.c_double]
+        _ionset.restype = ct.c_int
+    try:
+        _ionprof = lib.pvk_set_ion_profile
+    except AttributeError:
+        _ionprof = None
+    if _ionprof is not None:
+        _ionprof.argtypes = [ct.c_void_p, ct.c_int,
+                             ct.POINTER(ct.c_double)]
+        _ionprof.restype = ct.c_int
+    try:
+        _ionget = lib.pvk_get_ion_profile
+    except AttributeError:
+        _ionget = None
+    if _ionget is not None:
+        _ionget.argtypes = [ct.c_void_p, ct.c_int,
+                            ct.POINTER(ct.c_double)]
+        _ionget.restype = ct.c_int
+    try:
+        _ionstep = lib.pvk_ion_step
+    except AttributeError:
+        _ionstep = None
+    if _ionstep is not None:
+        _ionstep.argtypes = [ct.c_void_p, ct.c_double]
+        _ionstep.restype = ct.c_int
 
     # ── mesh.h ─────────────────────────────────────────────────────────
     lib.pvk_build_mesh.argtypes  = [ct.c_void_p, ct.POINTER(st.Device)]
@@ -235,6 +348,167 @@ class PvkLib:
         self._check(ctx, rc, "get_x")
         return list(out)
 
+    # ── model export ─────────────────────────────────────────────
+    def export_model(self, ctx: int, n: int) -> dict:
+        """导出 C 端 model 数组（与求解器内部离散完全一致）。
+
+        返回 dict：x_nm/x_cm, eps, chis, egs, Nc, Nv, ni, Nd, Na,
+        hc, node_layer, u_ref。
+        """
+        fn = getattr(self._lib, "pvk_export_model", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_export_model，需重新构建内核")
+        dbl = lambda: (ct.c_double * n)()
+        x_cm, eps, chis, egs = dbl(), dbl(), dbl(), dbl()
+        Nc, Nv, ni, Nd, Na, hc = dbl(), dbl(), dbl(), dbl(), dbl(), dbl()
+        node_layer = (ct.c_int * n)()
+        u_ref = ct.c_double(0.0)
+        rc = fn(ctx, n, x_cm, eps, chis, egs, Nc, Nv, ni, Nd, Na, hc,
+                node_layer, ct.byref(u_ref))
+        self._check(ctx, rc, "export_model")
+        return {
+            "x_cm": list(x_cm),
+            "x_nm": [v * 1e7 for v in x_cm],
+            "eps": list(eps),
+            "chis": list(chis),
+            "egs": list(egs),
+            "Nc": list(Nc),
+            "Nv": list(Nv),
+            "ni": list(ni),
+            "Nd": list(Nd),
+            "Na": list(Na),
+            "hc": list(hc),
+            "node_layer": list(node_layer),
+            "u_ref": float(u_ref.value),
+        }
+
+    # ── interface sheet (ABI 7-lite) ─────────────────────────────
+    def set_iface_sheet(self, ctx: int, layer: int, N_it_cm2: float) -> None:
+        """固定界面面电荷：layer 为界面左侧层号，N_it_cm2 为净面密度
+        (#/cm²)，负值 = 受主型负电荷；layer<0 或 N=0 关闭。"""
+        fn = getattr(self._lib, "pvk_set_iface_sheet", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_iface_sheet，需重新构建内核")
+        rc = fn(ctx, int(layer), float(N_it_cm2))
+        self._check(ctx, rc, "set_iface_sheet")
+
+    def set_iface_trap(self, ctx: int, layer: int, N_it_cm2: float,
+                       Et_eV: float, kind: int = 0,
+                       sig_n_cm2: float = 1e-15,
+                       sig_p_cm2: float = 1e-15,
+                       degen: float = 1.0, side: int = 0) -> None:
+        """界面态占据自洽：Et 相对 Ev，kind 0=acceptor/1=donor。
+        side 0=右侧节点（默认），1=左侧节点。"""
+        fn = getattr(self._lib, "pvk_set_iface_trap_side", None)
+        if fn is not None:
+            rc = fn(ctx, int(layer), float(N_it_cm2), float(Et_eV),
+                    int(kind), float(sig_n_cm2), float(sig_p_cm2),
+                    float(degen), int(side))
+            self._check(ctx, rc, "set_iface_trap_side")
+            return
+        if int(side) != 0:
+            raise RuntimeError("libpvk 不含 pvk_set_iface_trap_side，"
+                               "无法指定侧别，需重新构建内核")
+        fn = getattr(self._lib, "pvk_set_iface_trap", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_iface_trap，需重新构建内核")
+        rc = fn(ctx, int(layer), float(N_it_cm2), float(Et_eV),
+                int(kind), float(sig_n_cm2), float(sig_p_cm2),
+                float(degen))
+        self._check(ctx, rc, "set_iface_trap")
+
+    def set_iface_trap_mode(self, ctx: int, mode: int = 0) -> None:
+        """0=Q+R（默认），1=仅 R_it，2=仅 Q_it。"""
+        fn = getattr(self._lib, "pvk_set_iface_trap_mode", None)
+        if fn is None:
+            if int(mode) != 0:
+                raise RuntimeError("libpvk 不含 pvk_set_iface_trap_mode，"
+                                   "需重新构建内核")
+            return
+        rc = fn(ctx, int(mode))
+        self._check(ctx, rc, "set_iface_trap_mode")
+
+    def set_bulk_trap_slab(self, ctx: int, layer: int, depth_nm: float,
+                           Nt_cm3: float, Et_eV: float, kind: int = 0,
+                           sig_n_cm2: float = 1e-15,
+                           sig_p_cm2: float = 1e-15,
+                           degen: float = 1.0) -> None:
+        """界面附近体陷阱薄层（depth 从该层起点算起）。"""
+        fn = getattr(self._lib, "pvk_set_bulk_trap_slab", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_bulk_trap_slab，需重新构建内核")
+        rc = fn(ctx, int(layer), float(depth_nm), float(Nt_cm3),
+                float(Et_eV), int(kind), float(sig_n_cm2),
+                float(sig_p_cm2), float(degen))
+        self._check(ctx, rc, "set_bulk_trap_slab")
+
+    def set_bulk_trap_slab_mode(self, ctx: int, mode: int = 0) -> None:
+        """0=Q+R（默认），1=仅 R，2=仅 Q。"""
+        fn = getattr(self._lib, "pvk_set_bulk_trap_slab_mode", None)
+        if fn is None:
+            if int(mode) != 0:
+                raise RuntimeError("libpvk 不含 pvk_set_bulk_trap_slab_mode，"
+                                   "需重新构建内核")
+            return
+        rc = fn(ctx, int(mode))
+        self._check(ctx, rc, "set_bulk_trap_slab_mode")
+
+    def set_contact_mode(self, ctx: int, mode: int) -> None:
+        """0=选择性 cpl（默认），1=cpl 层两端 QFL 都钉（欧姆）。"""
+        fn = getattr(self._lib, "pvk_set_contact_mode", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_contact_mode，需重新构建内核")
+        rc = fn(ctx, int(mode))
+        self._check(ctx, rc, "set_contact_mode")
+
+    def set_rescue(self, ctx: int, mode: int = 1) -> None:
+        """失败点救援开关（0=关，1=开；需内核含 pvk_set_rescue）。"""
+        fn = getattr(self._lib, "pvk_set_rescue", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_rescue，需重新构建内核")
+        rc = fn(ctx, int(mode))
+        self._check(ctx, rc, "set_rescue")
+
+    # ── 可动离子迁移（ABI 7） ─────────────────────────────────────
+    def set_ion_migration(self, ctx: int, layer: int, z: float,
+                          D_cm2s: float, c0_cm3: float) -> None:
+        """配置单一可动离子：layer 为可动层号，z=+1/-1（z=0 为纯扩散诊断），
+        D 单位 cm²/s，c0 单位 cm⁻³（层内均匀初值，层外 0）。layer<0 或
+        D/c0<=0 关闭。"""
+        fn = getattr(self._lib, "pvk_set_ion_migration", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_ion_migration，需重新构建内核")
+        rc = fn(ctx, int(layer), float(z), float(D_cm2s), float(c0_cm3))
+        self._check(ctx, rc, "set_ion_migration")
+
+    def set_ion_profile(self, ctx: int, c_cm3) -> None:
+        """覆盖离子剖面（长度必须等于 node_count；层外自动清零）。"""
+        fn = getattr(self._lib, "pvk_set_ion_profile", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_ion_profile，需重新构建内核")
+        vals = [float(v) for v in c_cm3]
+        arr = (ct.c_double * len(vals))(*vals)
+        rc = fn(ctx, len(vals), arr)
+        self._check(ctx, rc, "set_ion_profile")
+
+    def get_ion_profile(self, ctx: int, n: int) -> list[float]:
+        """导出节点离子浓度（cm⁻³）。"""
+        fn = getattr(self._lib, "pvk_get_ion_profile", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_get_ion_profile，需重新构建内核")
+        out = (ct.c_double * n)()
+        rc = fn(ctx, int(n), out)
+        self._check(ctx, rc, "get_ion_profile")
+        return [float(v) for v in out]
+
+    def ion_step(self, ctx: int, dt_s: float) -> None:
+        """用上一次 solve_dc 收敛的 ψ 隐式推进一步离子连续性。"""
+        fn = getattr(self._lib, "pvk_ion_step", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_ion_step，需重新构建内核")
+        rc = fn(ctx, float(dt_s))
+        self._check(ctx, rc, "ion_step")
+
     # ── field getter ──────────────────────────────────────────────
     def get_field(self, ctx: int, field_id: int, n: int) -> list[float]:
         out = (ct.c_double * n)()
@@ -246,14 +520,6 @@ class PvkLib:
     def set_solver_opts(self, ctx: int, opts: st.SolverOpts) -> None:
         rc = self._lib.pvk_set_solver_opts(ctx, ct.byref(opts))
         self._check(ctx, rc, "set_solver_opts")
-
-    # ── 失败点救援（opt-in，默认关闭）─────────────────────────────
-    def set_rescue(self, ctx: int, mode: int = 1) -> None:
-        fn = getattr(self._lib, "pvk_set_rescue", None)
-        if fn is None:
-            raise RuntimeError("libpvk 不含 pvk_set_rescue，需重新构建内核")
-        rc = fn(ctx, int(mode))
-        self._check(ctx, rc, "set_rescue")
 
     # ── optics ────────────────────────────────────────────────────
     def optics_compute(self, ctx: int, dev: st.Device, opt: st.OpticsIn) -> None:

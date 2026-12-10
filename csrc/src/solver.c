@@ -1660,9 +1660,11 @@ static void dump_worst_rows(const pvk_model* m, const double* r,
     }
 }
 
-/* conmob：按局部载流子浓度更新吸收层节点的迁移率。
- * 采用 Caughey-Thomas 型工程近似，mu0 为 layer 的常数迁移率；
- * 只在 conmob_node=1 的节点更新，其余节点保持常数。 */
+/* conmob：经验载流子密度增强（不是 Atlas CONMOB 复刻）。
+ * mu = mu0 + (mu_max-mu0)*(N/(N+nref))^alpha，N 取局部 max(|n|,|p|)；
+ * Atlas CONMOB 是 Si/GaAs 的掺杂-迁移率查表（随掺杂降低），方向不同。
+ * 默认 mu_max=50/nref=3e17/alpha=1 是 HQ041 标定值，不是材料表；
+ * 只在 conmob_node=1 的吸收层节点更新，其余节点保持常数。 */
 static double conmob_mu(double mu0, double N, double nref, double alpha,
                         double mu_max) {
     if (!(mu0 > 0.0)) return mu0;

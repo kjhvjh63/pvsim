@@ -43,6 +43,7 @@ _FIELD_KEYS: Dict[str, str] = {
     "taun0": "taun_s", "taun": "taun_s",
     "taup0": "taup_s", "taup": "taup_s",
     "copt": "b_rad_cm3_s",
+    "augn": "augn_cm6s", "augp": "augp_cm6s",
 }
 
 # 同义键的优先级：先 300 K 值，再通用值
@@ -57,6 +58,8 @@ _PREFERENCE: Dict[str, Tuple[str, ...]] = {
     "mun_cm2Vs": ("mun",),
     "mup_cm2Vs": ("mup",),
     "b_rad_cm3_s": ("copt",),
+    "augn_cm6s": ("augn",),
+    "augp_cm6s": ("augp",),
 }
 
 _NAME_KEYS = ("name", "material")

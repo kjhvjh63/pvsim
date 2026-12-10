@@ -63,8 +63,8 @@ FIELD_ALIASES: Dict[str, str] = {
     "CONC": "N",
 }
 
-# 内核实现了 SRH 与辐射复合（optr → 材料 copt）；其余 Atlas 模型名只提示
-_SUPPORTED_MODELS = frozenset({"srh", "optr"})
+# 内核实现了 SRH、辐射复合（optr）、conmob 与 Auger；其余 Atlas 模型名只提示
+_SUPPORTED_MODELS = frozenset({"srh", "optr", "conmob", "auger"})
 
 # 内建材料参数（过渡用；数值与 schema.mapbi3_stack 一致）
 BUILTIN_MATERIALS: Dict[str, Dict[str, float]] = {
@@ -245,6 +245,11 @@ class DeckCompiler:
             # 首/末层是边界条件挂载点（DeviceSpec 的强制要求），
             # contact 语句可以额外把中间层也标成挂载点
             is_contact = num in forced_contacts or i in (0, n - 1)
+            if is_contact and region.material.upper() in CONTACT_MATERIALS:
+                # 电极材料（金属/透明导电）只钉边界条件、不产生载流子；
+                # 半导体端层（如裸 p-n 结 deck 的 Si）保留 is_gen，光学照常
+                # 产生载流子 —— 产生与否只看 is_gen，与 is_contact 解耦。
+                params["is_gen"] = False
             layers.append(LayerSpec(
                 name=region.name or region.material,
                 material=region.material,
@@ -301,8 +306,13 @@ class DeckCompiler:
         t_k = mesh.temperature if mesh is not None and mesh.temperature is not None else 300.0
         if nodes < 3:
             raise SpecError(f"mesh nodes={nodes} 太少，至少 3")
+        conmob = any("conmob" in (s.models or [])
+                     for s in deck.of(ast.ModelStmt))
+        auger = any("auger" in (s.models or [])
+                    for s in deck.of(ast.ModelStmt))
         return DeviceSpec(layers=layers, T_K=float(t_k), nodes=int(nodes),
-                          interface_refine=float(refine))
+                          interface_refine=float(refine),
+                          conmob=bool(conmob), auger=bool(auger))
 
     # ----- 光学 ---------------------------------------------------------
     def _build_optics(self, deck: ast.Deck) -> OpticsSpec:
