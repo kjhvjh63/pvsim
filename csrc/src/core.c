@@ -115,6 +115,7 @@ PVK_API pvk_ctx* pvk_create(pvk_log_fn log_cb, void* user) {
     ctx->bulk_slab_kind     = 0;
     ctx->bulk_slab_mode     = 0;
     ctx->contact_mode       = 0;
+    ctx->rescue_enable      = 0;
 
     /* 求解器默认选项 —— 与 Python SolverOpts 默认值一致 */
     ctx->solver_opts.res_tol      = 1e-8;
@@ -335,5 +336,12 @@ PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode) {
     if (mode != 0 && mode != 1) return PVK_EINVAL;
     if (ctx->contact_mode != mode) ctx->have_solution = 0;
     ctx->contact_mode = mode;
+    return PVK_OK;
+}
+
+PVK_API int pvk_set_rescue(pvk_ctx* ctx, int mode) {
+    if (!ctx) return PVK_EINVAL;
+    if (mode != 0 && mode != 1) return PVK_EINVAL;
+    ctx->rescue_enable = mode;
     return PVK_OK;
 }

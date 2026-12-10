@@ -145,6 +145,14 @@ PVK_API int pvk_set_bulk_trap_slab_mode(pvk_ctx* ctx, int mode);
  * 修改会清空 warm-start。 */
 PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode);
 
+/* 失败点救援（opt-in，默认 0=关闭；ABI 7 内加法符号）。
+ * 开启后，目标偏压点走完现有 continuation + 冷启动重试仍不收敛时：
+ *   1) 在 V+0.04/0.02/0.06/0.08 依次试欧姆接触（contact_mode=1）锚点；
+ *   2) 锚点收敛后切回目标接触模式，在同一点重试两次（第一次冷启动，
+ *      第二次沿用内核留下的 seed 暖启动状态）。
+ * 最终接受的解始终在目标 contact_mode 下收敛。关闭时逐位走旧路径。 */
+PVK_API int pvk_set_rescue(pvk_ctx* ctx, int mode);
+
 /* ---------------- ABI 7：可动离子迁移（卤素空位等） ----------------
  * 连续介质模型：单一可动离子种类，只在 layer 内可动（层外强制 0），
  * 层两端零通量（阻挡电极）。Poisson 电荷按 z*c 进入（与 trap 同口径）。

@@ -93,6 +93,9 @@ struct pvk_ctx {
     /* 接触模型：0=选择性 cpl（默认；多数 QFL 钉、少数零电流），
      * 1=cpl 层两端 QFL 都钉（欧姆/无限复合）。 */
     int           contact_mode;
+    /* 失败点救援开关/递归深度（默认 0=关闭；见 pvk_set_rescue）。 */
+    int           rescue_enable;
+    int           rescue_depth;
     /* 1 = state.fields[G_OPT] 与 last_device/last_optics 对应的产生率剖面
      * 一致，solve_dc 可跳过 pvk_optics_compute。build_mesh 会把所有 field
      * 重新 calloc，必须在这里置 0。 */

@@ -290,11 +290,16 @@ class Simulator:
     # ----- 单次求解 ------------------------------------------------------
     def run(self, spec: ProblemSpec,
             hook: Optional[ProgressHook] = None,
-            run_id: Optional[str] = None) -> SimResult:
+            run_id: Optional[str] = None,
+            rescue: bool = False) -> SimResult:
         """按 ``spec.sweep`` 的偏压网格逐点求解，返回 ``SimResult``。
 
         致命配置错误在碰内核之前就以 ``SpecError`` 抛出；warning 级
         问题通过 ``hook.on_log(LOG_WARN, ...)`` 上报后继续。
+
+        ``rescue=True`` 打开内核的失败点救援（opt-in，默认关闭；
+        需 DLL 含 pvk_set_rescue）。失败点用欧姆接触高偏压锚点 +
+        目标接触重试求中间支解；关闭时逐位走旧路径。
         """
         fatal, warnings = spec.validate_notes()
         if fatal:
@@ -315,6 +320,8 @@ class Simulator:
         ctx = self.lib.create()
         try:
             self.lib.set_solver_opts(ctx, sopts)
+            if rescue:
+                self.lib.set_rescue(ctx, 1)
             self.lib.build_mesh(ctx, dev)
             n_node = self.lib.node_count(ctx)
             if n_node < 3:

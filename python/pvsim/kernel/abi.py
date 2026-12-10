@@ -157,6 +157,15 @@ def bind_signatures(lib: ct.CDLL) -> None:
     ]
     lib.pvk_sweep_dc.restype  = ct.c_int
 
+    # 失败点救援（opt-in 加法符号，旧 DLL 可以没有）
+    try:
+        _rescue = lib.pvk_set_rescue
+    except AttributeError:
+        _rescue = None
+    if _rescue is not None:
+        _rescue.argtypes = [ct.c_void_p, ct.c_int]
+        _rescue.restype  = ct.c_int
+
 
 # ───────────────────────────────────────────────────────────────────────
 # PvkLib — 顶层封装，隐藏 argtypes/restype 的底层细节
@@ -237,6 +246,14 @@ class PvkLib:
     def set_solver_opts(self, ctx: int, opts: st.SolverOpts) -> None:
         rc = self._lib.pvk_set_solver_opts(ctx, ct.byref(opts))
         self._check(ctx, rc, "set_solver_opts")
+
+    # ── 失败点救援（opt-in，默认关闭）─────────────────────────────
+    def set_rescue(self, ctx: int, mode: int = 1) -> None:
+        fn = getattr(self._lib, "pvk_set_rescue", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_rescue，需重新构建内核")
+        rc = fn(ctx, int(mode))
+        self._check(ctx, rc, "set_rescue")
 
     # ── optics ────────────────────────────────────────────────────
     def optics_compute(self, ctx: int, dev: st.Device, opt: st.OpticsIn) -> None:

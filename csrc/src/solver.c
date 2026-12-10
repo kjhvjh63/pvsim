@@ -3244,6 +3244,66 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
         g_retry_depth--;
     }
 
+    /* 失败点救援（opt-in，默认关闭）：J≈0 拐点处的 S 形回线有折点，
+     * 电压 continuation / 冷启动都会在折点前停滞。救援用「欧姆接触
+     * 高偏压锚点 + 目标接触两次重试」：锚点把解支拉到高注入侧，切回
+     * 目标 contact_mode 后第一次重试（冷启动）更新接触层掩码并留下
+     * seed 暖启动状态，第二次即可落到目标方程的中间支解。最终接受的
+     * 解在目标 contact_mode 下收敛（rel<1e-3、两端电流一致）。 */
+    if (!info.converged && ctx->rescue_enable && ctx->rescue_depth == 0 &&
+        ctx->contact_mode == 0) {
+        static const double anch_dv[] = {0.04, 0.02, 0.06, 0.08};
+        const int nanch = (int)(sizeof(anch_dv) / sizeof(anch_dv[0]));
+        int saved_have = had_prev;
+        double saved_V = ctx->last_V_applied;
+        double saved_J = ctx->last_J;
+        int rescued = 0;
+        ctx->rescue_depth++;
+        for (int a = 0; a < nanch && !rescued; a++) {
+            pvk_bias b_hi = *bias;
+            b_hi.anode_V = bias->anode_V + anch_dv[a];
+            ctx->contact_mode = 1;      /* 与 pvk_set_contact_mode 同语义 */
+            ctx->have_solution = 0;
+            pvk_solve_info hi;
+            memset(&hi, 0, sizeof(hi));
+            hi.n = n;
+            int rc = pvk_solve_dc(ctx, dev, opt, &b_hi, &hi);
+            ctx->contact_mode = 0;
+            ctx->have_solution = 0;     /* 目标接触第一次重试走冷启动 */
+            if (rc == PVK_OK && hi.converged) {
+                /* 只在切回目标接触模式时清一次 warm-start（与
+                 * pvk_set_contact_mode 同语义）。后续重试保留第一次
+                 * 冷启动失败后内核留下的 seed/平衡态暖启动状态——
+                 * 第二次能落到中间支解正是靠这个状态。 */
+                for (int t = 0; t < 2 && !rescued; t++) {
+                    pvk_solve_info rt;
+                    memset(&rt, 0, sizeof(rt));
+                    rt.n = n;
+                    rc = pvk_solve_dc(ctx, dev, opt, bias, &rt);
+                    if (rc == PVK_OK && rt.converged) {
+                        info = rt;
+                        info.v_applied = V_app;
+                        from_retry = 1;
+                        done = 1;
+                        rescued = 1;
+                    }
+                }
+            }
+            if (!rescued) {
+                ctx->have_solution = saved_have;
+                ctx->last_V_applied = saved_V;
+                ctx->last_J = saved_J;
+            }
+        }
+        ctx->rescue_depth--;
+        if (!rescued) {
+            ctx->contact_mode = 0;
+            ctx->have_solution = saved_have;
+            ctx->last_V_applied = saved_V;
+            ctx->last_J = saved_J;
+        }
+    }
+
     double J = 0.0;
     if (info.converged && from_retry) {
         J = ctx->last_J;          /* 内层已写好 fields 与 last_J */
