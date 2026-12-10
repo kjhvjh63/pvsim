@@ -299,7 +299,7 @@ class Simulator:
 
         ``rescue=True`` 打开内核的失败点救援（opt-in，默认关闭；
         需 DLL 含 pvk_set_rescue）。失败点用欧姆接触高偏压锚点 +
-        目标接触重试求中间支解；关闭时逐位走旧路径。
+        目标接触重试，接到与两侧衔接的连续支；关闭时逐位走旧路径。
         """
         fatal, warnings = spec.validate_notes()
         if fatal:

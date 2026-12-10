@@ -146,7 +146,7 @@ PVK_API int pvk_set_bulk_trap_slab_mode(pvk_ctx* ctx, int mode);
 PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode);
 
 /* 失败点救援（opt-in，默认 0=关闭；ABI 7 内加法符号）。
- * 开启后，目标偏压点走完现有 continuation + 冷启动重试仍不收敛时：
+ * 用于 J≈0 拐点处 Newton 步长停滞（强曲率/多支，非物理无解）：
  *   1) 在 V+0.04/0.02/0.06/0.08 依次试欧姆接触（contact_mode=1）锚点；
  *   2) 锚点收敛后切回目标接触模式，在同一点重试两次（第一次冷启动，
  *      第二次沿用内核留下的 seed 暖启动状态）。

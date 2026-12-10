@@ -3244,12 +3244,14 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
         g_retry_depth--;
     }
 
-    /* 失败点救援（opt-in，默认关闭）：J≈0 拐点处的 S 形回线有折点，
-     * 电压 continuation / 冷启动都会在折点前停滞。救援用「欧姆接触
-     * 高偏压锚点 + 目标接触两次重试」：锚点把解支拉到高注入侧，切回
-     * 目标 contact_mode 后第一次重试（冷启动）更新接触层掩码并留下
-     * seed 暖启动状态，第二次即可落到目标方程的中间支解。最终接受的
-     * 解在目标 contact_mode 下收敛（rel<1e-3、两端电流一致）。 */
+    /* 失败点救援（opt-in，默认关闭）：J≈0 拐点处 J-V 曲率极大且存在
+     * 多支，正向 warm-start 的 Newton 会在 4–6 步后步长停滞
+     * （rel≈5e-2），但物理解连续存在（从高偏压侧反走可与低支在
+     * 1.12 V 衔接）。救援用「欧姆接触高偏压锚点 + 目标接触两次
+     * 重试」：锚点改变初值/接触层掩码路径，切回目标 contact_mode 后
+     * 第一次重试（冷启动）更新掩码并留下 seed 暖启动状态，第二次接到
+     * 与两侧衔接的连续支。最终解在目标 contact_mode 下收敛
+     * （rel<1e-3、两端电流一致）。 */
     if (!info.converged && ctx->rescue_enable && ctx->rescue_depth == 0 &&
         ctx->contact_mode == 0) {
         static const double anch_dv[] = {0.04, 0.02, 0.06, 0.08};
