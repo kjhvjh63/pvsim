@@ -18,7 +18,9 @@
     python scripts/verify_kink_rescue.py --rescue 0
     python scripts/verify_kink_rescue.py --rescue 1
 
-注意：本脚本只读平台目录；nk 缓存写到 %TEMP%，不写平台 Outputs。
+注意：本脚本只读平台目录；nk 缓存写在 csrc/build-rescue/nk_cache
+（内核仓库内，已被 .gitignore 的 build* 规则忽略），不写平台目录。
+PVSIM_VENDOR 可指向打过 vendor 补丁的 pvsim 目录（默认平台 vendor）。
 """
 from __future__ import annotations
 
@@ -26,7 +28,8 @@ import argparse
 import ctypes as ct
 import os
 import sys
-import tempfile
+
+sys.dont_write_bytecode = True  # 只读平台依赖，不写平台 __pycache__
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +38,9 @@ PLAT = Path(os.environ.get("PVSIM_PLATFORM", r"D:\交互界面"))
 DECK_ROOT = Path(os.environ.get(
     "PVSIM_LJ_DECKS",
     r"D:\交互界面_data\atlas_corpus\teacher\lijiaxi_extra2"))
-DEFAULT_DLL = Path(__file__).resolve().parents[1] / "csrc" / "build-rescue" / "libpvk.dll"
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DLL = ROOT / "csrc" / "build-rescue" / "libpvk.dll"
+CACHE_ROOT = ROOT / "csrc" / "build-rescue" / "nk_cache"
 
 DECKS = {
     "LJ052": "LJ052_ZnO_VBi1e19",
@@ -79,7 +84,7 @@ def build_nk_dir(deck_id: str, rep) -> str:
     """与平台 build_nk_dir 同口径，但缓存写到 %TEMP%，不碰平台目录。"""
     from perovskite.data import optics as data_optics
 
-    d = Path(tempfile.gettempdir()) / "pvk_lj_nk" / deck_id
+    d = CACHE_ROOT / deck_id
     d.mkdir(parents=True, exist_ok=True)
     src_root = Path(r"D:\交互界面_data\datasets\nk")
     for f in src_root.glob("*.txt"):
@@ -103,7 +108,7 @@ def build_nk_dir(deck_id: str, rep) -> str:
 
 def make_spec(deck_id: str):
     sys.path.insert(0, str(PLAT))
-    sys.path.insert(0, str(PLAT / "vendor"))
+    sys.path.insert(0, os.environ.get("PVSIM_VENDOR", str(PLAT / "vendor")))
     from perovskite.data.silvaco_deck import parse_deck_text
     from perovskite.solvers import atlas_compat
     from pvsim.script import DeckCompiler

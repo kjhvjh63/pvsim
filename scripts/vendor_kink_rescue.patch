@@ -1,0 +1,65 @@
+--- a/vendor/pvsim/kernel/abi.py
++++ b/vendor/pvsim/kernel/abi.py
+@@ -269,6 +269,15 @@
+         ct.POINTER(st.SolveInfo),
+     ]
+     lib.pvk_sweep_dc.restype  = ct.c_int
++
++    # 失败点救援（opt-in 加法符号，旧 DLL 可以没有）
++    try:
++        _rescue = lib.pvk_set_rescue
++    except AttributeError:
++        _rescue = None
++    if _rescue is not None:
++        _rescue.argtypes = [ct.c_void_p, ct.c_int]
++        _rescue.restype  = ct.c_int
+ 
+ 
+ # ───────────────────────────────────────────────────────────────────────
+@@ -452,6 +461,14 @@
+         rc = fn(ctx, int(mode))
+         self._check(ctx, rc, "set_contact_mode")
+ 
++    def set_rescue(self, ctx: int, mode: int = 1) -> None:
++        """失败点救援开关（0=关，1=开；需内核含 pvk_set_rescue）。"""
++        fn = getattr(self._lib, "pvk_set_rescue", None)
++        if fn is None:
++            raise RuntimeError("libpvk 不含 pvk_set_rescue，需重新构建内核")
++        rc = fn(ctx, int(mode))
++        self._check(ctx, rc, "set_rescue")
++
+     # ── 可动离子迁移（ABI 7） ─────────────────────────────────────
+     def set_ion_migration(self, ctx: int, layer: int, z: float,
+                           D_cm2s: float, c0_cm3: float) -> None:
+--- a/vendor/pvsim/solver/simulator.py
++++ b/vendor/pvsim/solver/simulator.py
+@@ -430,7 +430,8 @@
+             iface_trap: Optional[Tuple[int, ...]] = None,
+             bulk_trap_slab: Optional[Tuple[int, ...]] = None,
+             contact_mode: int = 0,
+-            continuation: Optional[Any] = None) -> SimResult:
++            continuation: Optional[Any] = None,
++            rescue: bool = False) -> SimResult:
+         """按 ``spec.sweep`` 的偏压网格逐点求解，返回 ``SimResult``。
+ 
+         致命配置错误在碰内核之前就以 ``SpecError`` 抛出；warning 级
+@@ -461,6 +462,10 @@
+         与旧行为逐位一致）；True 或 dict 走
+         :class:`ContinuationConfig` 的 copt homotopy。每个成功重试的
+         偏压点最终仍在目标模型参数（copt 不残留抬升值）上收敛。
++
++        ``rescue=True`` 打开内核失败点救援（opt-in，默认关闭；需 DLL
++        含 pvk_set_rescue）。失败点用欧姆接触高偏压锚点 + 目标接触
++        重试，接到与两侧衔接的连续支；最终解仍在目标 contact_mode 下收敛。
+         """
+         fatal, warnings = spec.validate_notes()
+         if fatal:
+@@ -490,6 +495,8 @@
+         ctx = self.lib.create()
+         try:
+             self.lib.set_solver_opts(ctx, sopts)
++            if rescue:
++                self.lib.set_rescue(ctx, 1)
+             self.lib.build_mesh(ctx, dev)
+             if iface_sheet is not None:
+                 self.lib.set_iface_sheet(ctx, int(iface_sheet[0]),

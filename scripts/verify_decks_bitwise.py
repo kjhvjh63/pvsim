@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import sys
+
+sys.dont_write_bytecode = True  # 只读平台依赖，不写平台 __pycache__
 from pathlib import Path
 
 import numpy as np
