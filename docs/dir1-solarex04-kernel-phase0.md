@@ -609,3 +609,76 @@ Atlas 末 InGaP 节点 2.3e8(x=0)/5.9e8(x=50) 低 44–112×），E_Fp−Ev=0.74
 - 下一步建议（一句话）：转向输运参数/物理——在 E1 守恒口径下重测 InGaP mup（50→200/500）与核对
   Atlas ingap 的默认/ conmob 迁移率，并做 FD 原型；网格/节点归属/首格宽度/几何平均 SRV 已排除。
 
+## 12. B10：E1 口径 mup 重测（P1）+ Atlas 迁移率/conmob 核对（P2）+ FD 原型（P3）（2026-12-20，分支 dir1/solarex04-kernel-b10）
+
+- 构建：`csrc/build-b10/libpvk.dll`，md5 `3d97b9d79d383122c9301f15fc635a03`；门禁日志 `csrc/build-b10/`。
+- 统一口径：build-b10、floor=1e-14、E1=1e-2、nodes=800、φ=1e17、v_stop=0、coherent=True；EQE_anode；
+  默认不设 `PVK_FD` 与 B9 逐位一致（600 off 0.1929 等）；`deck_baseline_gate` 38/38 全部 +0.000、
+  `run_all_benchmarks` 37/37 PASS。
+
+### 12.1 P1：InGaP mup 重测（E1 守恒口径，内存改 stack[0].params.mup）
+
+| mup | 600 off EQE_anode (imb) | 600 SRV 5e5 EQE_anode (imb) | 650 off EQE_anode (imb) | P(997.33) | P(1000 界面) | dPHIP L / R | JP_edge R off / 5e5 | 650 JP_edge |
+|---|---|---|---|---|---|---|---|---|
+| 50 | 0.1929 (0.055%) | 0.1461 (0.085%) | 0.5263 (0.312%) | 4.52e9 | 1.225e6 | 0.194 / 1.022 | -2.437 / -2.250 | -0.420 |
+| 200 | 0.2196 (0.978%) | 0.1646 (0.072%) | 0.5288 (0.311%) | 1.32e9 | 1.425e6 | 0.158 / 1.023 | -2.833 / -2.621 | -0.460 |
+| 500 | 0.2255 (0.953%) | 0.1690 (0.071%) | 0.5295 (0.329%) | 5.46e8 | 1.472e6 | 0.135 / 1.023 | -2.927 / -2.708 | -0.469 |
+| 1000 | 0.2275 (0.944%) | 0.1705 (0.070%) | 0.5297 (0.329%) | 2.78e8 | 1.489e6 | 0.117 / 1.023 | -2.959 / -2.739 | -0.473 |
+
+- mup 50→200 让 600 off +0.0267 (+13.8%)、5e5 +0.0185 (+12.7%)；200→1000 只再 +0.008（饱和 ~0.228）；
+  650 几乎不动（+0.0034）。界面节点 P(1000) 仍 1.2–1.5e6（不随 mup 上去），P(997.33) 随 mup 降到
+  2.78e8（接近 Atlas 2.32e8），但 dPHIP_R 恒 ~1.023 eV。→ mup 即使放大到 1000 也只能补 600 缺口
+  （0.118）的 ~30%（0.193→0.228），其余 ~0.083 仍未解释；E1 口径下 mup 比非守恒口径更弱。
+
+### 12.2 P2：Atlas manual 迁移率/conmob 核对（pymupdf 读 atlas_users1.pdf）
+
+- 手册只给出两种 CONMOB 查表：Si `Table 3-45`（p182–183）与 GaAs `Table 6-18`（p531–532）；
+  p520 明确"default coefficients exist only for Silicon … not suitable for compound materials"；
+  InGaP 节（p536–537）只给 Eg/χ/有效质量/ε，不含 MUN0/MUP0/CONMOB 默认参数（低场迁移率仅提
+  ANALYTIC 可用于 InP/GaP、Sotoodeh 可选用于 InGaP）；手册无 Ge 的 CONMOB 表。deckbuild_out（l.348–399）
+  仅打印"Concentration Dependent Mobility … Using built-in model"无具体数值 → **Atlas 对 InGaP/Ge 的
+  CONMOB 实际有效迁移率手册未公开，未决**（需 Atlas 输出 eMob/hMob 或 MOBILITY print 核对）。
+- 参照手册表值（Nd=8e17 InGaP / 6e18 Ge n+ / 8.5e17 Ge p；8.5e17 为 8e17–1e18 线性插值）：
+
+| 位置 | Si 表 μn / μp | GaAs 表 μn / μp | 内核取值 μn / μp |
+|---|---|---|---|
+| InGaP 8e17 | 279 / 186.9 | 2747 / 186.9 | 1000 / **50** |
+| Ge 6e18 | 113.6 / 74.5 | 1424 / 74.5 | 3900 / 1900 |
+| Ge 8.5e17 | 272 / 184.7 | 2710 / 182.7 | 3900 / 1900 |
+
+- 若 Atlas 对非 Si/GaAs 也回退到同一内置空穴表（8e17 处 μp=186.9），则内核 InGaP mup=50 **偏小 3.7×**；
+  P1 显示 mup 50→200 可把 600 off 从 0.193 提到 0.220（+0.027），与"表回退"假设方向上能解释一部分；
+  但内核 Ge 迁移率又比表值高 2.7–34×，若 Atlas 真用表回退，Ge 电阻会更大却收集更多——矛盾，故该假设
+  **未决**，需 Atlas 实测 eMob/hMob。
+
+### 12.3 P3：Fermi-Dirac 原型 `PVK_FD`（opt-in，默认 0）
+
+- 实现（solver.c）：`pvk_model.fd_enable`（model_init 读一次 `PVK_FD=1`）；`fd_half(η)=(2/√π)F_{1/2}(η)`：
+  η≤−2 用级数 ∑(−1)^{k+1}e^{kη}/k^{3/2}，−2<η<4 用 10 阶 Chebyshev（Clenshaw），η≥4 用 Sommerfeld
+  三项 `0.7522528η^{3/2}+0.9280547η^{-1/2}+0.8014591η^{-5/2}`；`node_dens`（原 solver.c:218 附近）与
+  `eq_dens` 的 `Nc*exp(en)`/`Nv*exp(ep)` 换 `Nc*fd_half(en)`/`Nv*fd_half(ep)`（clamp ±280 保留）。
+  **额外必要修正**：仅改 node_dens/eq_dens 时 FD 立即失败（nok=0/1、nan，seed it=0 rmax~1e27）——SG
+  Bernoulli 自变量按 Boltzmann 恒等式写成带边差，FD 下平衡态零电流被破坏（与 B6 E_A 同源）。故 fd_enable=1
+  时在 residual / residual_local / fill_fields / terminal_currents 把 SG 自变量改为
+  `ln(n_R/n_L)−Δ(un/Vt)`（空穴 `ln(p_L/p_R)−Δ(up/Vt)`），Boltzmann 极限与原式恒等，默认 0 仍走原式逐位不变。
+  ni 仍 Boltzmann 口径（Atlas 的 ni.fermi/bgn 未实现）。
+- fd_half 精度验证（vs 数值积分）：η=−30/10/4/−2 相对误差 ≤1e-10（级数）；η=0/1/2/3 为
+  −6.5e-6/−7.1e-7/+2.1e-6/−1.6e-6；η=4/8/20/50 为 −6.9e-4/−5.4e-5/−1.6e-7/−6.3e-10；全域最差 0.07%（≪1%）。
+- 结果（mup=50，E1 口径）：
+
+| 工况 | FD off EQE_anode (imb) | FD on EQE_anode (imb) | Δ | FD on dPHIP R / JP_edge R | FD on P(1000) / P(997.33) | FD on nok |
+|---|---|---|---|---|---|---|
+| 600 SRV off | 0.1929 (0.055%) | 0.1928 (0.871%) | −0.0001 (−0.05%) | 1.0320 / -2.4108 | 1.206e6 / 4.360e9 | 1/1 |
+| 600 SRV 5e5 | 0.1461 (0.085%) | 0.1504 (0.612%) | +0.0043 (+2.9%) | 1.0386 / -2.2438 | 1.206e6 / 4.360e9 | 1/1 |
+| 650 SRV off | 0.5263 (0.312%) | 0.5256 (0.218%) | −0.0007 (−0.13%) | 0.9659 / -0.4167 | 1.745e5 / 6.298e8 | 1/1 |
+
+- FD 影响 ~0.1–3%，与 B3 预估（几个%～十五%）一致偏小，**不能解释** 600 缺口；P(1000) 仍 ~1.2e6，
+  dPHIP_R 只 +0.01 eV（1.032 vs 1.022），未近 Atlas 1.18/0.311。
+- 暗态/平衡：equilibrium homotopy 在 FD 下正常完成（FD 求解首先通过）；V=0、flux=0 的暗态 Newton
+  在 FD off/on 都是 nok=0/1（J=nan，历史已知暗态收敛地板 §1.3，非 FD 回归）。暗态未引入明显异常。
+- 结论：P1+P2+P3 合并看，mup（即使 1000）最多补 ~0.035，FD ~−0.0001～+0.004，均远小于 600 缺口
+  （0.118 off / 0.193 on）；B8/B9 已排除节点归属/几何，B6 排除 SRV 取法；剩余最可能为一致的界面带阶/
+  偶极子（同时改 Poisson 密度与 SG）或 Atlas 2D 横向效应（x 依赖 2.5×）与界面 s.s 取法差异。
+- 下一步建议（一句话）：做**一致的界面偶极子/带阶实验**（在 Poisson 与 SG 同时改界面势阶，保持细致平衡），
+  并让 Atlas 导出 eMob/hMob 核对迁移率（P2 未决）；FD/mup/网格/节点归属/几何均已排除。
+
