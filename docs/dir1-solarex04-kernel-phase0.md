@@ -137,3 +137,58 @@ InGaP/Ge 界面（ΔEv≈1.27 eV）跳变 1.36 eV，anode 空穴电流 15.05 A/m
   fermi/ni.fermi/bgn/界面 s.p=1e6）；③ nodes=800 V=0 求解噪声地板（§1.3）。**未决**：②的贡献需
   关 conmob/改 mup/Fermi-Dirac 的敏感性实验分离；建议下一轮 B2 界面 SRV + InGaP 输运参数敏感性，
   默认开关保持关闭。
+
+## 4. B2 原型与消融结果（2026-12-20，分支 dir1/solarex04-kernel-b2）
+
+- 构建：`csrc/build-b2/libpvk.dll`，md5 `4cbef24b91df34307ebf9ea4dca62471`；日志 `csrc/build-b2/`。
+- 改动（仅 `csrc/src/solver.c`，默认关）：`pvk_model` 加 `iface_srv_*`（8 项上限）；
+  `model_init` 解析 `PVK_IFACE_SRV="sn,sp[,layer[,mode]];..."`（未设=关；`layer` 缺省 0，
+  sn/sp 任一 ≤0 忽略）；`iface_srv_match` 要求边两侧 `node_layer` 不同且 |Δχ| 或 |ΔEg| > 0.01 eV；
+  `iface_srv_edge_u/iface_srv_node_src` 在 `residual` 与 `residual_local` 的 src 加 U_s/hc（雅可比一致）。
+- 公式（Atlas 表面复合 SRH 型）：`U_s=(n·p−ni²)/[(p+ni)/sp+(n+ni)/sn]` [cm⁻²s⁻¹]，p1=n1=ni。
+  mode 0：n,p,ni 取两侧几何平均（=对数平均），面复合落在界面节点 i（左层，x=界面坐标）；
+  mode 1：n,p,ni 取窄带隙侧节点（本例 Ge），面复合落在该侧节点（先试"Ge 密度挂在 InGaP 节点"
+  → nok=0/1、EQE=nan：用邻居密度却耦合自身 φp，病态；改落在密度所在节点后全部 nok=1/1）。
+  平衡时 np=ni²（逐节点）⇒ U_s=0，细致平衡成立。
+- 口径：nodes=800，`PVK_CPL_MINOR_FLOOR=1e-14`（B1），coherent=True，v_stop=0，spectrum=([λ],[1e17])，
+  EQE_direct=|J|·1e-3/(qφ)；全部 nok=1/1（除注明）。
+
+| PVK_IFACE_SRV | 600 mode0 | 650 mode0 | 600 mode1 | 650 mode1 |
+|---|---|---|---|---|
+| 不设 / 0,0 | 0.2170 | 0.5422 | 0.2170 | 0.5422 |
+| 1e5,1e5 | 0.2169 | 0.5421 | 0.2066 | 0.5204 |
+| 1e6,1e6 | 0.2158 | 0.5426 | **0.1568** | **0.4051** |
+| 1e7,1e7 | 0.2083 | nan (nok=0/1) | 0.0334 | 0.2471 |
+
+- mode 0（几何平均）在 s=1e6 几乎无效果（−0.001/+0.0004）：ΔEv=1.27 eV 使 InGaP 界面
+  p=1.2e6、Ge 侧 p=1.3e10，p_if=√≈1.2e8 → U_s≈p_if·sn≈1.2e14 cm⁻²s⁻¹，仅为生成通量
+  （6.7e16 cm⁻²s⁻¹ 量级）的 ~0.2% → 几何平均不能解释 Atlas 650 差距。
+- mode 1（窄带隙侧）s=1e6：650 0.5422→0.4051（向 Silvaco 0.4407 靠近，略过冲 −0.036）；
+  600 0.2170→0.1568（下降，离 0.311 更远）。→ 界面复合只能降低收集，不能填 600 缺口。
+
+| InGaP 消融（floor=1e-14，无 iface SRV） | 600 nm EQE_direct | 650 nm EQE_direct | nok |
+|---|---|---|---|
+| mup=5 | 0.1348 | 0.5313 | 1/1 |
+| mup=50（基线） | 0.2170 | 0.5422 | 1/1 |
+| mup=200 | 0.2404 | 0.5447 | 1/1 |
+| mup=500 | 0.2462 | 0.5463 | 1/1 |
+| mup=1000 | 0.2482 | 0.5465 | 1/1 |
+| conmob_kernel=False / True | 0.2170 / 0.2170 | 0.5422 / 0.5422 | 1/1 |
+
+- conmob_kernel=True 与 False 逐位相同：内核经验 conmob 只把 μ 往 `mu_max`(默认 50) 抬，
+  InGaP mun=1000/mup=50 均不受影响（no-op）。
+- **未决**：内核无 Fermi-Dirac/ni.fermi/bgn 实现（`silvaco_deck` 解析已记录"未接入内核"），Atlas 开了
+  `models srh conmob fermi ni.fermi bgn optr auger` → 不可消融，需实现 FD/BGN 或取 Atlas 同参数对照。
+- **600 nm 0.217→0.311（差 0.094）归因判断**：mup 50→1000（20×，非物理上限）只 +0.031（≈33%），
+  且 0.248 饱和（再增 μ 无效，疑受异质界面 SG 输运/边界限制，未决）；conmob 贡献 0；Atlas 同款
+  界面 SRV(s=1e6, mode1) 反而 −0.060（即 Atlas 在 s=1e6 下仍达 0.311，内核缺的是别的机制）；
+  剩余 ≥0.063（若叠加 SRV 则 ~0.154）归因于 FD/ni.fermi/bgn、异质界面输运口径（Atlas affinity
+  规则/TE 处理）与 InGaP 材料参数（mup=50 为文献值非 Silvaco 默认）等 → 未决，需要 FD/BGN 实现
+  或等效对照实验。
+- **650 nm 0.542→0.441（差 0.101）**：mode1 s=1e6 给 −0.137（0.405），量级对得上但略过冲；
+  Atlas 界面 `s.s` 在异质界面究竟用哪侧载流子密度/何种平均未核实（手册口径）→ 未决。
+- 默认路径（不设两 env）：`deck_baseline_gate.py` PASS（38/38 全部 +0.000）；`run_all_benchmarks.py`
+  37/37 PASS（全部通过）。本表所有结果均需 `PVK_CPL_MINOR_FLOOR=1e-14`（B1）配合，两项开关默认均关。
+- 建议：正式实现需把 deck `interface s.s` 解析为 per-interface SRV 配置、明确取 Atlas 同口径的
+  界面载流子取法；600 nm 追平（0.311）不是单一 SRV/mup 开关能达成，需 FD/ni.fermi/bgn 与
+  异质界面输运（亲和规则/TE）方向另立原型。

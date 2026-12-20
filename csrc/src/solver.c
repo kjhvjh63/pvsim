@@ -181,6 +181,14 @@ typedef struct {
     /* 两端接触的有限表面复合速度 cm/s（0=无限，保持旧行为）。取该端
      * 边界节点所在层的 srv_cm_s。 */
     double  srv[2];
+    /* opt-in（B2）：异质界面 SRV（环境变量 PVK_IFACE_SRV="sn,sp[,layer];..."）。
+     * 默认 iface_srv_n=0 时完全不走新路径（逐位不变）。界面复合落在
+     * 界面节点（左层节点，x=界面坐标）的 src 上。 */
+    int     iface_srv_n;
+    int     iface_srv_layer[8];
+    double  iface_srv_sn[8];
+    double  iface_srv_sp[8];
+    int     iface_srv_mode[8];   /* 0=几何平均, 1=窄带隙侧(carrier 取该侧) */
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -237,6 +245,76 @@ static double srv_out_flux(double S, double ni, double n_i, double p_i) {
     }
     double n0 = ni * ni / (p_i > 1e-30 ? p_i : 1e-30);   /* 空穴多数 → 电子 */
     return S * (n_i - n0);
+}
+
+/* 异质界面 SRV（opt-in B2）。界面边 (i,i+1)：node_layer[i]=L、node_layer[i+1]=R
+ * 且 |Δχ| 或 |ΔEg| > 0.01 eV 视为异质界面；界面节点 i 恰好落在界面坐标上，
+ * 其有限体积控制体中心即界面 → 面复合率 U_s 全部计入节点 i 的 src（除以 hc[i]），
+ * 两侧电流仍由边通量守恒。公式取 Atlas 表面复合 SRH 型：
+ *   U_s = (n·p − ni²) / [(p + ni)/sp + (n + ni)/sn]   [cm⁻²s⁻¹，正=复合]
+ * 界面载流子取两侧节点的几何（对数）平均：n=√(nL·nR)、p=√(pL·pR)、
+ * ni=√(niL·niR)。平衡时每个节点 n·p=ni² ⇒ n·p−ni²≡0（细致平衡逐位成立）。 */
+static const double* iface_srv_match(const pvk_model* m, int i,
+                                     double* sn, double* sp, int* mode) {
+    if (m->iface_srv_n <= 0 || i < 0 || i + 1 >= m->n) return NULL;
+    if (m->node_layer[i] == m->node_layer[i + 1]) return NULL;
+    if (fabs(m->chi[i + 1] - m->chi[i]) <= 0.01 &&
+        fabs(m->Eg[i + 1] - m->Eg[i]) <= 0.01) return NULL;
+    for (int k = 0; k < m->iface_srv_n; k++) {
+        if (m->iface_srv_layer[k] == m->node_layer[i]) {
+            *sn = m->iface_srv_sn[k];
+            *sp = m->iface_srv_sp[k];
+            *mode = m->iface_srv_mode[k];
+            return &m->iface_srv_sn[k];
+        }
+    }
+    return NULL;
+}
+
+/* 单条异质界面边 (i,i+1) 的面复合率 U [cm⁻²s⁻¹] 与承接节点 snk：
+ * mode 0=几何平均（落在左界面节点 i）；mode 1=窄带隙侧电荷/ni（落在该侧节点，
+ * 耦合局部、避免"用 Ge 密度却挂在 InGaP 节点上"的病态）。 */
+static double iface_srv_edge_u(const pvk_model* m, int i,
+                               const double* nbuf, const double* pbuf,
+                               int* snk_node) {
+    double sn, sp;
+    int mode = 0;
+    if (!iface_srv_match(m, i, &sn, &sp, &mode)) return 0.0;
+    if (!(sn > 0.0) || !(sp > 0.0)) return 0.0;
+    double n, p, ni;
+    int snk = i;
+    if (mode == 1) {
+        int k = (m->Eg[i + 1] < m->Eg[i]) ? i + 1 : i;
+        n = nbuf[k]; p = pbuf[k]; ni = m->ni[k]; snk = k;
+    } else {
+        n = sqrt(fmax(nbuf[i], 0.0) * fmax(nbuf[i + 1], 0.0));
+        p = sqrt(fmax(pbuf[i], 0.0) * fmax(pbuf[i + 1], 0.0));
+        ni = sqrt(fmax(m->ni[i], 0.0) * fmax(m->ni[i + 1], 0.0));
+    }
+    double den = (p + ni) / sp + (n + ni) / sn;
+    if (!(den > 0.0)) return 0.0;
+    double U = (n * p - ni * ni) / den;
+    if (!isfinite(U)) return 0.0;
+    *snk_node = snk;
+    return U;
+}
+
+static double iface_srv_node_src(const pvk_model* m, int node,
+                                 const double* nbuf, const double* pbuf) {
+    if (m->iface_srv_n <= 0 || node < 0 || node >= m->n ||
+        !(m->hc[node] > 0.0)) return 0.0;
+    double tot = 0.0;
+    if (node + 1 < m->n) {
+        int snk = -1;
+        double U = iface_srv_edge_u(m, node, nbuf, pbuf, &snk);
+        if (snk == node) tot += U / m->hc[node];
+    }
+    if (node > 0) {
+        int snk = -1;
+        double U = iface_srv_edge_u(m, node - 1, nbuf, pbuf, &snk);
+        if (snk == node) tot += U / m->hc[node];
+    }
+    return tot;
 }
 
 /* 连续方程行的归一尺度：max(本载流子边通量, 总电流, 全器件源项)/hc。
@@ -640,6 +718,7 @@ static double residual(const pvk_model* m, const double* u, double* r,
             int sn = iface_trap_node(m, i);
             src += iface_trap_rate(m, sn, nbuf[sn], pbuf[sn]) / m->hc[i];
         }
+        if (m->iface_srv_n) src += iface_srv_node_src(m, i, nbuf, pbuf);
         int iface_row = (i == first_free || i == first_free2 ||
                          i == last_free || i == last_free2);
 
@@ -916,6 +995,7 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         int sn = iface_trap_node(m, i);
         src += iface_trap_rate(m, sn, nbuf[sn], pbuf[sn]) / m->hc[i];
     }
+    if (m->iface_srv_n) src += iface_srv_node_src(m, i, nbuf, pbuf);
 
     /* 有限表面复合：与 residual() 中的边界通量替换逐项一致 */
     if (m->srv[0] > 0.0 && i == m->free_first) {
@@ -1212,6 +1292,37 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->x = ctx->mesh.x;
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
+
+    /* opt-in（B2）：解析 PVK_IFACE_SRV="sn,sp[,layer];..."（未设=关）。
+     * 每项 layer 缺省 0（首层与第二层之间）；sn/sp 任一 <=0 视为该项关闭。 */
+    m->iface_srv_n = 0;
+    {
+        const char* env = getenv("PVK_IFACE_SRV");
+        if (env && env[0]) {
+            char buf[512];
+            strncpy(buf, env, sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = '\0';
+            char* tok = buf;
+            while (tok && *tok && m->iface_srv_n < 8) {
+                char* sep = strchr(tok, ';');
+                if (sep) *sep = '\0';
+                double sn = 0.0, sp = 0.0;
+                int lay = 0, mode = 0;
+                int got = sscanf(tok, "%lf,%lf,%d,%d", &sn, &sp, &lay, &mode);
+                if (got >= 2 && sn > 0.0 && sp > 0.0 && isfinite(sn) &&
+                    isfinite(sp) && lay >= 0) {
+                    int k = m->iface_srv_n++;
+                    m->iface_srv_layer[k] = lay;
+                    m->iface_srv_sn[k] = sn;
+                    m->iface_srv_sp[k] = sp;
+                    m->iface_srv_mode[k] = (got >= 4 && mode == 1) ? 1 : 0;
+                }
+                tok = sep ? sep + 1 : NULL;
+            }
+            if (m->iface_srv_n > 0)
+                pvk__log(ctx, PVK_LOG_INFO, "iface srv enabled (PVK_IFACE_SRV)");
+        }
+    }
     /* ABI 7：离子电荷指针（ctx 持久拥有；每次 model_init 重新挂接） */
     m->ion_c = (ctx->ion_enable && ctx->ion_c) ? ctx->ion_c : NULL;
     m->ion_z = ctx->ion_z;
