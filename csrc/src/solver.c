@@ -3023,6 +3023,23 @@ static int mesh_matches(const pvk_ctx* ctx, const pvk_device* dev) {
     if (ctx->mesh.sig_n_layers != dev->n_layers) return 0;
     if (ctx->mesh.sig_nodes != dev->nodes) return 0;
     if (fabs(ctx->mesh.sig_refine - dev->interface_refine) > 1e-12) return 0;
+    double hl = 0.0, hr = 0.0;
+    {
+        const char* e = getenv("PVK_IFACE_H_L_NM");
+        if (e && e[0]) {
+            char* end = NULL;
+            double v = strtod(e, &end);
+            if (end != e && isfinite(v) && v > 0.0) hl = v * 1e-7;
+        }
+        e = getenv("PVK_IFACE_H_R_NM");
+        if (e && e[0]) {
+            char* end = NULL;
+            double v = strtod(e, &end);
+            if (end != e && isfinite(v) && v > 0.0) hr = v * 1e-7;
+        }
+    }
+    if (fabs(ctx->mesh.sig_h_l - hl) > 1e-15 ||
+        fabs(ctx->mesh.sig_h_r - hr) > 1e-15) return 0;
     double total = 0.0;
     for (int i = 0; i < dev->n_layers; i++) total += dev->layers[i].thick_nm;
     return fabs(total - ctx->mesh.sig_total_nm) < 1e-9;
