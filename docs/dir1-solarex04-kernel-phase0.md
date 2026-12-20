@@ -99,3 +99,41 @@ InGaP/Ge 界面（ΔEv≈1.27 eV）跳变 1.36 eV，anode 空穴电流 15.05 A/m
   - 前置：先解 §1.3 的 V=0 牛顿不稳（否则 nodes≥700 不可用）。
 - 验收：默认 201 节点逐位不变；opt-in 后 600/650 nm G 逐层占比 = 精确 TMM（0.9386/0.0612/0.0002、
   0.0919/0.8360/0.0721）；600 nm EQE_direct 的 Ge 部分 = 0.041。
+
+## 3. B1 原型结果（2026-12-20，分支 dir1/solarex04-kernel-b1）
+
+- 改动（仅 `csrc/src/solver.c::mark_contact_layer`）：新增环境变量 `PVK_CPL_MINOR_FLOOR`
+  （每次标记读一次，非热点；未设/<=0/非有限取 1.0 = 原行为逐位不变），cathode/anode 两处
+  `fmin(nn,pp) > 1.0` 改为 `> minor_floor`（两处共用同一 floor）。无 ABI 改动。
+- 构建：`csrc/build-b1/libpvk.dll`（独立目录，未覆盖 vendor），md5 `b042e47b6c05c290108e52791e6a0b88`；
+  门禁日志在 `csrc/build-b1/{deck_baseline_gate.log,run_all_benchmarks.log}`。
+- A/B 口径：`layer2_pilot.internal_run`，nodes=800（实际 824 节点），coherent=True，v_stop=0.0，
+  单波长 `spectrum=([λ],[1e17])`（φ=1e17 cm⁻²s⁻¹，约 0.67 sun）；EQE_direct=|J|·1e-3/(q·φ)。
+  另测 φ=1e16 作通量敏感性；G_OPT 由本 DLL 计算，与开关无关。
+
+| 开关 | 600 nm nok | 600 J (mA/cm²) | 600 EQE_direct | 600 Pmax(InGaP) | 650 nm nok | 650 J | 650 EQE_direct | 650 Pmax(InGaP) |
+|---|---|---|---|---|---|---|---|---|
+| 默认 (unset) | 1/1 | -0.4910 | **0.0306** | 6.2e-12 | 1/1 | -8.1175 | **0.5067** | 5.6e-11 |
+| 1e-12 | 1/1 | -0.4910 | 0.0306 | 6.2e-12 | 1/1 | -8.1175 | 0.5067 | 5.6e-11 |
+| 1e-14 | 1/1 | -3.4771 | **0.2170** | 4.66e11 | 1/1 | -8.6864 | **0.5422** | 4.13e10 |
+| 1e-15 | 1/1 | -3.4771 | 0.2170 | 4.66e11 | 1/1 | -8.6864 | 0.5422 | 4.13e10 |
+
+- G 逐层占比（所有行相同）：600 nm [0.9377, 0.0621, 0.0002]；650 nm [0.0932, 0.8323, 0.0746]；
+  qG_abs/qG_all（φ=1e17）：600 10.032/10.697 mA/cm²（A=0.6677），650 8.0573/8.8858（A=0.5546）。
+- PVK_DEBUG（nodes=800）：默认 `contact layer: cathode 22 nodes (7.7..1000.0 nm, lay=0, maj=1), anode 0 nodes`；
+  floor=1e-14 → `cathode 0 nodes ..., anode 0 nodes`（整层 InGaP 释放为有源层，空穴连续性恢复）。
+- 默认逐位：vendor/libpvk.dll 与 build-b1 默认路径在 nodes=800、600/650 nm 上 J、EQE、Pmax、Gfr、qG
+  打印位数完全相同。
+- 通量敏感性：φ=1e16 时默认 600/650 = 0.0364/0.3951，floor=1e-14 = 0.1854/0.5466（小电流 0.06–0.3 mA/cm²
+  接近求解器 relaxed-accept 噪声地板，偏高/偏低 10–30%；φ=1e17 的 600/650 结果与 650 的 0.54 一致）。
+- nodes=201（可选）：默认 600/650 = 0.0001/0.3434；floor=1e-14 = 0.1607/0.4406（650 已≈Silvaco 0.4407；
+  600 仍受 §1.1 网格/光学 G 欠采样 0.9874/0.0118/0.0008 限制）。
+- 门禁（新 DLL、不设开关）：`deck_baseline_gate.py` PASS（38 例全部 +0.000）；`run_all_benchmarks.py`
+  37/37 PASS（结论：全部通过）。
+- 结论：B1 开关释放 InGaP 后 P 从 ~1e-12 升到 4.7e11（Atlas 1e10–1e11 量级，机制确认）；600 nm
+  EQE_direct 0.031→0.217（**未到 0.25 验收线**，Silvaco 0.311）；650 nm 0.507→0.542（离 Atlas 0.441 更远，
+  印证缺 B2 界面 SRV）。剩余 600 nm 缺口候选原因：① Ge 部分仅收 74%（0.0306 vs Ge 吸收 0.0416）；
+  ② InGaP 空穴收集 0.186/0.626≈30% vs Atlas 44%（mup=50 是文献值、非 Silvaco 默认+conmob，且缺
+  fermi/ni.fermi/bgn/界面 s.p=1e6）；③ nodes=800 V=0 求解噪声地板（§1.3）。**未决**：②的贡献需
+  关 conmob/改 mup/Fermi-Dirac 的敏感性实验分离；建议下一轮 B2 界面 SRV + InGaP 输运参数敏感性，
+  默认开关保持关闭。

@@ -2369,10 +2369,25 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
     int n = m->n;
     memset(m->cpl, 0, sizeof(unsigned char) * (size_t)n);
 
+    /* opt-in（B1）：接触层少子密度下限，默认 1.0 与原逻辑逐位等价。
+     * 宽禁带窗层（InGaP：ni≈417, 平衡少子 p0≈2e-13 < 1）会被整层标成
+     * cpl 而删掉少子连续性；PVK_CPL_MINOR_FLOOR>0 时放宽门槛，保留其
+     * 少子方程。每次标记读一次（非 Newton 热点），未设/<=0/非有限取 1.0。 */
+    double minor_floor = 1.0;
+    {
+        const char* env = getenv("PVK_CPL_MINOR_FLOOR");
+        if (env && env[0]) {
+            char* end = NULL;
+            double v = strtod(env, &end);
+            if (end != env && isfinite(v) && v > 0.0) minor_floor = v;
+        }
+    }
+
     /* 只在「少数载流子数值上已经消失」的重掺杂层里整层钉扎（电极/简并层）：
      * 这类节点的连续性方程退化成 0=0，不钉会把雅可比搞奇异。
-     * 少子密度 >= 1 cm⁻³ 的半导体层（如裸 p-n 结 deck 的 1e15 n-Si/p-Si）
-     * 是真正的有源区，必须保留漂移扩散——否则光生载流子无处收集（Jsc≈0）。 */
+     * 少子密度 >= floor cm⁻³（默认 1）的半导体层（如裸 p-n 结 deck 的
+     * 1e15 n-Si/p-Si）是真正的有源区，必须保留漂移扩散——否则光生载流子
+     * 无处收集（Jsc≈0）。 */
     int i = 0;
     while (i < n && m->bc[i]) i++;
     if (i < n) {
@@ -2382,7 +2397,7 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
             eq_dens(m, i, u[i], &nn, &pp);
             thr = 1e3 * (m->ni[i] > 1.0 ? m->ni[i] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
-            if (fmin(nn, pp) > 1.0) break;      /* 少子可解：留给漂移扩散 */
+            if (fmin(nn, pp) > minor_floor) break;  /* 少子可解：留给漂移扩散 */
             m->cpl[i] = 1;
             m->cpl_maj[i] = (nn >= pp) ? 1 : 2;
         }
@@ -2397,7 +2412,7 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
             eq_dens(m, j, u[j], &nn, &pp);
             thr = 1e3 * (m->ni[j] > 1.0 ? m->ni[j] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
-            if (fmin(nn, pp) > 1.0) break;      /* 同上：半导体层不整层钉 */
+            if (fmin(nn, pp) > minor_floor) break;  /* 同上：半导体层不整层钉 */
             m->cpl[j] = 2;
             m->cpl_maj[j] = (nn >= pp) ? 1 : 2;
         }
