@@ -196,6 +196,10 @@ typedef struct {
     /* opt-in（B10 P3）：PVK_FD=1 用归一化 Fermi-Dirac F_{1/2} 代替 Boltzmann；
      * ni 仍 Boltzmann 口径（Atlas 的 ni.fermi/bgn 未实现）。默认 0=逐位不变。 */
     int     fd_enable;
+    /* opt-in（B11）：PVK_IFACE_DIPOLE_EV=delta[,layer]；把左层 χ 平移 −delta
+     * （Ec/Ev 整体上移 delta，ΔEv/ΔEc 一致地降 delta）。默认 0=逐位不变。 */
+    double  iface_dipole_eV;
+    int     iface_dipole_layer;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -1511,6 +1515,34 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             if (end != env && v == 1) m->fd_enable = 1;
         }
     }
+    /* opt-in（B11）：PVK_IFACE_DIPOLE_EV="delta[,layer]"（eV）；缺省 layer =
+     * 第一个异质界面（|Δχ| 或 |ΔEg|>0.01 eV）的左侧层。默认 0=关。 */
+    m->iface_dipole_eV = 0.0;
+    m->iface_dipole_layer = -1;
+    {
+        const char* env = getenv("PVK_IFACE_DIPOLE_EV");
+        if (env && env[0]) {
+            double d = 0.0;
+            int lay = -1;
+            int got = sscanf(env, "%lf,%d", &d, &lay);
+            if (got >= 1 && isfinite(d) && d != 0.0) {
+                if (got < 2 || lay < 0) {
+                    lay = 0;
+                    for (int li = 0; li + 1 < dev->n_layers; li++) {
+                        if (fabs(dev->layers[li].chi_eV - dev->layers[li+1].chi_eV) > 0.01 ||
+                            fabs(dev->layers[li].Eg_eV - dev->layers[li+1].Eg_eV) > 0.01) {
+                            lay = li;
+                            break;
+                        }
+                    }
+                }
+                if (lay >= 0 && lay < dev->n_layers) {
+                    m->iface_dipole_eV = d;
+                    m->iface_dipole_layer = lay;
+                }
+            }
+        }
+    }
 
     /* 带边 homotopy 的参考点：全器件带隙最小的一层（含电极）。
      * 这是历史沿用的路径：参考点带隙越窄、本征载流子越少（Au 的
@@ -1541,6 +1573,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
      * homo 同时缩放掺杂：homo=0 时整个器件是本征、同一带结构，
      * 各层电中性电位全是 ψ=0（含两个电极的边界值），初值即精确解。 */
     double chi_C = homo_lerp(Cb->chi_eV, chi_ref, homo);
+    if (m->iface_dipole_eV != 0.0 && lic == m->iface_dipole_layer)
+        chi_C -= homo * m->iface_dipole_eV;
     double eg_C  = homo_lerp(Cb->Eg_eV,  eg_ref,  homo);
     double nc_C  = Cb->Nc_cm3 > 0 ? Cb->Nc_cm3 : 1.0;
     double nv_C  = Cb->Nv_cm3 > 0 ? Cb->Nv_cm3 : 1.0;
@@ -1553,6 +1587,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
      * 注意电化学势符号：阳极静电势比阴极高 V_app 时，电子的准费米势
      * 下降 q·V_app —— 所以 φ = -V_app，ψ 上则是 +V_app。 */
     double chi_A = homo_lerp(Ab->chi_eV, chi_ref, homo);
+    if (m->iface_dipole_eV != 0.0 && lia == m->iface_dipole_layer)
+        chi_A -= homo * m->iface_dipole_eV;
     double eg_A  = homo_lerp(Ab->Eg_eV,  eg_ref,  homo);
     double nc_A  = Ab->Nc_cm3 > 0 ? Ab->Nc_cm3 : 1.0;
     double nv_A  = Ab->Nv_cm3 > 0 ? Ab->Nv_cm3 : 1.0;
@@ -1677,6 +1713,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         const pvk_layer* L = &dev->layers[li];
 
         double chi_i = homo_lerp(L->chi_eV, chi_ref, homo);
+        if (m->iface_dipole_eV != 0.0 && li == m->iface_dipole_layer)
+            chi_i -= homo * m->iface_dipole_eV;
         double eg_i  = homo_lerp(L->Eg_eV,  eg_ref,  homo);
 
         m->eps[i]  = PVK_EPS0 * (L->eps_r > 0 ? L->eps_r : 1.0);
