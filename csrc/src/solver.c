@@ -1802,6 +1802,83 @@ static void update_mobilities(pvk_model* m, const double* nbuf,
     }
 }
 
+/* 终端电流（与 fill_fields 的 JL/JR 同公式、同取边规则）：cathode 侧边 =
+ * 首个 pin→free 边，anode 侧边 = 最后一个 free→pin 边；只算这两条边。
+ * 用于 E1 的 opt-in 守恒判据（不改 fill_fields 默认数值路径）。 */
+static int terminal_currents(const pvk_model* m, const double* u,
+                             double* JL_out, double* JR_out) {
+    int n = m->n;
+    int iL = -1, iR = -1;
+    for (int i = 0; i + 1 < n; i++) {
+        int pinL = m->bc[i] || m->cpl[i];
+        int pinR = m->bc[i + 1] || m->cpl[i + 1];
+        if (pinL && !pinR && iL < 0) iL = i;
+        if (!pinL && pinR) iR = i;
+    }
+    if (iL < 0 || iR < 0) return 0;
+    double jl = 0.0, jr = 0.0;
+    int idx[2] = { iL, iR };
+    for (int e = 0; e < 2; e++) {
+        int i = idx[e];
+        double n0, p0, n1, p1;
+        node_dens(m, i, u, &n0, &p0);
+        node_dens(m, i + 1, u, &n1, &p1);
+        double hR = m->h[i];
+        double duR = u[i + 1] - u[i];
+        double dn = duR + (m->chis[i + 1] - m->chis[i])
+                    + log(m->Nc[i + 1] / m->Nc[i]);
+        double dp = duR + (m->chis[i + 1] - m->chis[i])
+                    + (m->egs[i + 1] - m->egs[i])
+                    + log(m->Nv[i] / m->Nv[i + 1]);
+        double jn_e = m->mun[i + 1] * m->Vt / hR *
+                      (n1 * bern(dn) - n0 * bern(-dn));
+        double jp_e = m->mup[i + 1] * m->Vt / hR *
+                      (p0 * bern(dp) - p1 * bern(-dp));
+        double jne = -jn_e * PVK_Q_C * 1000.0;
+        double jpe = -jp_e * PVK_Q_C * 1000.0;
+        if (e == 0 && m->srv[0] > 0.0) {
+            int k = iL + 1;
+            double nk, pk;
+            node_dens(m, k, u, &nk, &pk);
+            double fo = srv_out_flux(m->srv[0], m->ni[k], nk, pk);
+            if (nk >= pk) jpe = fo * PVK_Q_C * 1000.0;
+            else          jne = -fo * PVK_Q_C * 1000.0;
+        }
+        if (e == 1 && m->srv[1] > 0.0) {
+            int k = iR;
+            double nk, pk;
+            node_dens(m, k, u, &nk, &pk);
+            double fo = srv_out_flux(m->srv[1], m->ni[k], nk, pk);
+            if (nk >= pk) jpe = -fo * PVK_Q_C * 1000.0;
+            else          jne = fo * PVK_Q_C * 1000.0;
+        }
+        if (e == 0) jl = jne + jpe;
+        else        jr = jne + jpe;
+    }
+    *JL_out = jl;
+    *JR_out = jr;
+    return 1;
+}
+
+/* E1 opt-in：|JL-JR|/max(|JL|,|JR|,1e-30) <= tol；找不到两端时放行(1)。 */
+static int conserve_ok(const pvk_model* m, const double* u, double tol,
+                       double* jl_out, double* jr_out, double* imb_out) {
+    double jl = 0.0, jr = 0.0;
+    if (!terminal_currents(m, u, &jl, &jr)) {
+        if (jl_out) *jl_out = jl;
+        if (jr_out) *jr_out = jr;
+        if (imb_out) *imb_out = 0.0;
+        return 1;
+    }
+    double den = fmax(fmax(fabs(jl), fabs(jr)), 1e-30);
+    double imb = fabs(jl - jr) / den;
+    if (!isfinite(imb)) imb = 1e300;
+    if (jl_out) *jl_out = jl;
+    if (jr_out) *jr_out = jr;
+    if (imb_out) *imb_out = imb;
+    return imb <= tol;
+}
+
 static int solve_newton(pvk_model* m, double* u,
                         const pvk_solver_opts* opts, pvk_solve_info* out) {
     const int n = m->n;
@@ -1836,6 +1913,18 @@ static int solve_newton(pvk_model* m, double* u,
     double alpha0 = opts && opts->damping > 0 ? opts->damping : 1.0;
     if (alpha0 > 1.0) alpha0 = 1.0;
 
+    /* E1 opt-in（PVK_CONSERVE_TOL，默认 0/未设=旧路径逐位不变）：
+     * >0 时所有 accept 路径额外要求 |JL-JR|/max(|JL|,|JR|,1e-30) <= tol。 */
+    double conserve_tol = 0.0;
+    {
+        const char* env = getenv("PVK_CONSERVE_TOL");
+        if (env && env[0]) {
+            char* end = NULL;
+            double v = strtod(env, &end);
+            if (end != env && isfinite(v) && v > 0.0) conserve_tol = v;
+        }
+    }
+
     double rn = residual(m, u, r, nbuf, pbuf, rnet, NULL, NULL);
     if (m->conmob) {
         update_mobilities(m, nbuf, pbuf);
@@ -1859,7 +1948,17 @@ static int solve_newton(pvk_model* m, double* u,
     double rn_chk = rn;
 
     for (int it = 0; it < maxit_ext; it++) {
-        if (rn < tol) { converged = 1; break; }
+        if (rn < tol) {
+            int cok = 1;
+            if (conserve_tol > 0.0) {
+                double jl = 0.0, jr = 0.0, imb = 0.0;
+                cok = conserve_ok(m, u, conserve_tol, &jl, &jr, &imb);
+                if (!cok && getenv("PVK_DEBUG"))
+                    fprintf(stderr, "[pvk] rn<tol conserve reject it=%d imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
+                            it, imb, jl, jr, conserve_tol);
+            }
+            if (cok) { converged = 1; break; }
+        }
 
         if (getenv("PVK_DEBUG"))
             fprintf(stderr, "[pvk] it=%d rn=%.6e\n", it, rn);
@@ -2008,7 +2107,15 @@ static int solve_newton(pvk_model* m, double* u,
             /* hid_now：被 eq_minority 替换的行按真实方程算的最大不平衡度。
              * 1500nm 亮态的塌缩解（吸收层全层钉扎）rel/rn 双假收敛，
              * 但隐藏行不平衡 ~O(1)（产生率无处泄放），在这里被拦下。 */
-            if (rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2) converged = 1;
+            int cok = 1;
+            if (conserve_tol > 0.0) {
+                double jl = 0.0, jr = 0.0, imb = 0.0;
+                cok = conserve_ok(m, u, conserve_tol, &jl, &jr, &imb);
+                if (!cok && getenv("PVK_DEBUG"))
+                    fprintf(stderr, "[pvk] conserve reject it=%d imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
+                            it, imb, jl, jr, conserve_tol);
+            }
+            if (rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2 && cok) converged = 1;
             if (converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] relaxed accept: rel=%.2e rn=%.2e hid=%.2e\n",
                         rel_now, rn, hid_now);
@@ -2021,7 +2128,15 @@ static int solve_newton(pvk_model* m, double* u,
         if (alpha * dumax < 1e-7) {
             double rel_now = 0.0, hid_now = 0.0;
             residual(m, u, utmp, nb2, pb2, rn2, &rel_now, &hid_now);
-            converged = (rel_now < 1e-2 && hid_now < 1e-2) ? 1 : 0;
+            int cok = 1;
+            if (conserve_tol > 0.0) {
+                double jl = 0.0, jr = 0.0, imb = 0.0;
+                cok = conserve_ok(m, u, conserve_tol, &jl, &jr, &imb);
+                if (!cok && getenv("PVK_DEBUG"))
+                    fprintf(stderr, "[pvk] 步长停滞 conserve reject imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
+                            imb, jl, jr, conserve_tol);
+            }
+            converged = (rel_now < 1e-2 && hid_now < 1e-2 && cok) ? 1 : 0;
             if (!converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] 步长停滞但 rel=%.3e hid=%.3e，判为未收敛\n",
                         rel_now, hid_now);
