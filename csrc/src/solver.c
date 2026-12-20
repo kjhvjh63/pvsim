@@ -89,6 +89,7 @@ typedef struct {
     const double* x;    /* [n] cm */
     const double* h;    /* [n-1] cm */
     const int*    node_layer;
+    int*          node_layer_owned; /* opt-in S1（PVK_IFACE_NODE_SIDE=1）时自有 */
 
     double* eps;        /* F/cm */
     double* chi;        /* eV */
@@ -1245,6 +1246,7 @@ static void model_free(pvk_model* m) {
     pvk__free(m->G);    pvk__free(m->ni);
     pvk__free(m->chis); pvk__free(m->egs);
     pvk__free(m->hc);
+    pvk__free(m->node_layer_owned);
     pvk__free(m->bc);
     pvk__free(m->cpl);
     pvk__free(m->cpl_maj);
@@ -1309,6 +1311,37 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->x = ctx->mesh.x;
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
+
+    /* opt-in（B8 S1）：PVK_IFACE_NODE_SIDE=1 把恰好落在异质界面上的节点
+     * （原 mesh 归左层）改归右层：节点 χ/Eg/Nc/Nv/mu/掺杂/ni 全取右层，
+     * 使异质边移到左层末节点→界面节点之间（模拟 Atlas 的节点归属）。
+     * 仅异质界面（|Δχ| 或 |ΔEg| > 0.01 eV）生效；同质界面不动；默认 0=关。 */
+    {
+        const char* env = getenv("PVK_IFACE_NODE_SIDE");
+        int side = 0;
+        if (env && env[0]) side = atoi(env);
+        if (side == 1 && dev && dev->n_layers > 1) {
+            int* owned = (int*)pvk__malloc(sizeof(int) * (size_t)n);
+            if (owned) {
+                for (int i = 0; i < n; i++)
+                    owned[i] = ctx->mesh.node_layer[i];
+                for (int i = 0; i + 1 < n; i++) {
+                    int la = ctx->mesh.node_layer[i];
+                    int lb = ctx->mesh.node_layer[i + 1];
+                    if (la == lb || la < 0 || lb < 0 ||
+                        la >= dev->n_layers || lb >= dev->n_layers) continue;
+                    const pvk_layer* A = &dev->layers[la];
+                    const pvk_layer* B = &dev->layers[lb];
+                    if (fabs(A->chi_eV - B->chi_eV) <= 0.01 &&
+                        fabs(A->Eg_eV - B->Eg_eV) <= 0.01) continue;
+                    owned[i] = lb;
+                }
+                m->node_layer_owned = owned;
+                m->node_layer = owned;
+                pvk__log(ctx, PVK_LOG_INFO, "iface node side=1 (hetero node -> right layer)");
+            }
+        }
+    }
 
     /* opt-in（B2）：解析 PVK_IFACE_SRV="sn,sp[,layer];..."（未设=关）。
      * 每项 layer 缺省 0（首层与第二层之间）；sn/sp 任一 <=0 视为该项关闭。 */
@@ -1558,7 +1591,7 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     }
 
     for (int i = 0; i < n; i++) {
-        int li = ctx->mesh.node_layer[i];
+        int li = m->node_layer[i];
         if (li < 0 || li >= dev->n_layers) li = 0;
         const pvk_layer* L = &dev->layers[li];
 
