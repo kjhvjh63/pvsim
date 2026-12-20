@@ -189,6 +189,9 @@ typedef struct {
     double  iface_srv_sn[8];
     double  iface_srv_sp[8];
     int     iface_srv_mode[8];   /* 0=几何平均, 1=窄带隙侧(carrier 取该侧) */
+    /* opt-in（B6 D1）：异质界面边 SG 有效势里的 (Δchis, Δegs) 缩放系数
+     * （PVK_IFACE_BO_SCALE，默认 1.0=原行为逐位不变）。 */
+    double  iface_bo_scale;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -232,6 +235,16 @@ static void node_dens(const pvk_model* m, int i, const double* u,
     ep = clampd(ep, -280.0, 280.0);
     *nout = m->Nc[i] * exp(en);
     *pout = m->Nv[i] * exp(ep);
+}
+
+/* B6 D1：异质界面边的带阶缩放系数（非异质边/默认 1.0 恒返回 1.0）。 */
+static double iface_bo_scale_edge(const pvk_model* m, int i) {
+    if (m->iface_bo_scale == 1.0) return 1.0;
+    if (i < 0 || i + 1 >= m->n) return 1.0;
+    if (m->node_layer[i] == m->node_layer[i + 1]) return 1.0;
+    if (fabs(m->chi[i + 1] - m->chi[i]) <= 0.01 &&
+        fabs(m->Eg[i + 1] - m->Eg[i]) <= 0.01) return 1.0;
+    return m->iface_bo_scale;
 }
 
 /* 端面表面复合的**外流**粒子通量（cm⁻²s⁻¹，正数 = 载流子离开器件）：
@@ -699,15 +712,17 @@ static double residual(const pvk_model* m, const double* u, double* r,
          * 等效地：δn 就是“带边 + kT·lnNc”这个广义能级之差除以 Vt。 */
         double duR = u[i+1] - u[i];
         double duL = u[i]   - u[i-1];
-        double dnR = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-        double dnL = duL + (m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
+        double boR = iface_bo_scale_edge(m, i);
+        double boL = iface_bo_scale_edge(m, i - 1);
+        double dnR = duR + boR*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+        double dnL = duL + boL*(m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
         /* 空穴与之对称（Ev = Ec - Eg，注意 p 的指数里是 (Ev-Efp)/Vt，
          * 所以零电流条件 p_L/p_R = e^δp 给出的带边项符号与电子相反）：
          *   δp = Δψ/Vt + Δχ/Vt + ΔEg/Vt + ln(Nv_L/Nv_R) */
-        double dpR = duR + (m->chis[i+1] - m->chis[i])
-                     + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
-        double dpL = duL + (m->chis[i]   - m->chis[i-1])
-                     + (m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
+        double dpR = duR + boR*(m->chis[i+1] - m->chis[i])
+                     + boR*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+        double dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
+                     + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
         double jnR = m->mun[i+1] * m->Vt / hR *
                      (nbuf[i+1] * bern(dnR) - nbuf[i] * bern(-dnR));
         double jnL = m->mun[i] * m->Vt / hL *
@@ -975,12 +990,14 @@ static void residual_local(const pvk_model* m, const double* u, int i,
 
     double duR = u[i+1] - u[i];
     double duL = u[i]   - u[i-1];
-    double dnR = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-    double dnL = duL + (m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
-    double dpR = duR + (m->chis[i+1] - m->chis[i])
-                 + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
-    double dpL = duL + (m->chis[i]   - m->chis[i-1])
-                 + (m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
+    double boR = iface_bo_scale_edge(m, i);
+    double boL = iface_bo_scale_edge(m, i - 1);
+    double dnR = duR + boR*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+    double dnL = duL + boL*(m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
+    double dpR = duR + boR*(m->chis[i+1] - m->chis[i])
+                 + boR*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+    double dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
+                 + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
     double jnR = m->mun[i+1] * m->Vt / hR *
                  (nbuf[i+1] * bern(dnR) - nbuf[i] * bern(-dnR));
     double jnL = m->mun[i] * m->Vt / hL *
@@ -1368,6 +1385,18 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     double Vt = m->Vt;
     const pvk_layer* C = &dev->layers[0];
     const pvk_layer* A = &dev->layers[dev->n_layers - 1];
+
+    /* opt-in（B6 D1）：PVK_IFACE_BO_SCALE，异质界面边 (Δχ,ΔEg) 缩放，默认 1.0 */
+    m->iface_bo_scale = 1.0;
+    {
+        const char* env = getenv("PVK_IFACE_BO_SCALE");
+        if (env && env[0]) {
+            char* end = NULL;
+            double v = strtod(env, &end);
+            if (end != env && isfinite(v) && v >= 0.0)
+                m->iface_bo_scale = v;
+        }
+    }
 
     /* 带边 homotopy 的参考点：全器件带隙最小的一层（含电极）。
      * 这是历史沿用的路径：参考点带隙越窄、本征载流子越少（Au 的
@@ -1825,10 +1854,11 @@ static int terminal_currents(const pvk_model* m, const double* u,
         node_dens(m, i + 1, u, &n1, &p1);
         double hR = m->h[i];
         double duR = u[i + 1] - u[i];
-        double dn = duR + (m->chis[i + 1] - m->chis[i])
+        double bo = iface_bo_scale_edge(m, i);
+        double dn = duR + bo*(m->chis[i + 1] - m->chis[i])
                     + log(m->Nc[i + 1] / m->Nc[i]);
-        double dp = duR + (m->chis[i + 1] - m->chis[i])
-                    + (m->egs[i + 1] - m->egs[i])
+        double dp = duR + bo*(m->chis[i + 1] - m->chis[i])
+                    + bo*(m->egs[i + 1] - m->egs[i])
                     + log(m->Nv[i] / m->Nv[i + 1]);
         double jn_e = m->mun[i + 1] * m->Vt / hR *
                       (n1 * bern(dn) - n0 * bern(-dn));
@@ -2881,9 +2911,10 @@ static void fill_fields(pvk_ctx* ctx, pvk_model* m, const double* u,
     for (int i = 0; i < n - 1; i++) {
         double hR = m->h[i];
         double duR = u[i+1] - u[i];
-        double dn  = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-        double dp  = duR + (m->chis[i+1] - m->chis[i])
-                     + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+        double bo = iface_bo_scale_edge(m, i);
+        double dn  = duR + bo*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+        double dp  = duR + bo*(m->chis[i+1] - m->chis[i])
+                     + bo*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
         eedge[i] = -duR * Vt / hR;
         double jn_e = m->mun[i+1] * Vt / hR *
                       (nbuf[i+1] * bern(dn) - nbuf[i] * bern(-dn));
