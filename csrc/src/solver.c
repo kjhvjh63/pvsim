@@ -200,6 +200,11 @@ typedef struct {
      * （Ec/Ev 整体上移 delta，ΔEv/ΔEc 一致地降 delta）。默认 0=逐位不变。 */
     double  iface_dipole_eV;
     int     iface_dipole_layer;
+    /* opt-in（B15）：异质边通量口径。iface_mu_mode: 0=R 节点 μ（默认），
+     * 1=左/右 μ 调和平均，2=算术平均；te_vel_cm_s>0 时异质边改用有限
+     * 热速度 TE 限流（与 SG 同符号、平衡零电流）。默认 0=逐位不变。 */
+    int     iface_mu_mode;
+    double  te_vel_cm_s;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -303,6 +308,46 @@ static double iface_bo_scale_edge(const pvk_model* m, int i) {
     if (fabs(m->chi[i + 1] - m->chi[i]) <= 0.01 &&
         fabs(m->Eg[i + 1] - m->Eg[i]) <= 0.01) return 1.0;
     return m->iface_bo_scale;
+}
+
+static int is_hetero_edge(const pvk_model* m, int i) {
+    if (i < 0 || i + 1 >= m->n) return 0;
+    if (m->node_layer[i] == m->node_layer[i + 1]) return 0;
+    return (fabs(m->chi[i + 1] - m->chi[i]) > 0.01 ||
+            fabs(m->Eg[i + 1] - m->Eg[i]) > 0.01);
+}
+
+static double iface_edge_mu(const pvk_model* m, int i,
+                            double muL, double muR) {
+    if (m->iface_mu_mode && is_hetero_edge(m, i)) {
+        if (m->iface_mu_mode == 1) {
+            double s = muL + muR;
+            return s > 0.0 ? 2.0 * muL * muR / s : 0.0;
+        }
+        return 0.5 * (muL + muR);
+    }
+    return muR;
+}
+
+/* 粒子通量（cm^-2 s^-1）：电子边 flux = μVt/h [nR B(dn) - nL B(-dn)]；
+ * 空穴边 flux = μVt/h [pL B(dp) - pR B(-dp)]。T3：异质边改用 TE 限流
+ * （v_T 乘平衡修正密度差，平衡时 dn=ln(nR/nL)/dp=ln(pL/pR) 自动为零）。 */
+static double edge_flux_n(const pvk_model* m, int i, double nL, double nR,
+                          double dn, double muL, double muR) {
+    if (m->te_vel_cm_s > 0.0 && is_hetero_edge(m, i))
+        return m->te_vel_cm_s *
+               (nR - nL * exp(clampd(dn, -280.0, 280.0)));
+    return iface_edge_mu(m, i, muL, muR) * m->Vt / m->h[i] *
+           (nR * bern(dn) - nL * bern(-dn));
+}
+
+static double edge_flux_p(const pvk_model* m, int i, double pL, double pR,
+                          double dp, double muL, double muR) {
+    if (m->te_vel_cm_s > 0.0 && is_hetero_edge(m, i))
+        return m->te_vel_cm_s *
+               (pL - pR * exp(clampd(dp, -280.0, 280.0)));
+    return iface_edge_mu(m, i, muL, muR) * m->Vt / m->h[i] *
+           (pL * bern(dp) - pR * bern(-dp));
 }
 
 /* 端面表面复合的**外流**粒子通量（cm⁻²s⁻¹，正数 = 载流子离开器件）：
@@ -791,10 +836,10 @@ static double residual(const pvk_model* m, const double* u, double* r,
             dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
                   + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
         }
-        double jnR = m->mun[i+1] * m->Vt / hR *
-                     (nbuf[i+1] * bern(dnR) - nbuf[i] * bern(-dnR));
-        double jnL = m->mun[i] * m->Vt / hL *
-                     (nbuf[i] * bern(dnL) - nbuf[i-1] * bern(-dnL));
+        double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR,
+                                 m->mun[i], m->mun[i+1]);
+        double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL,
+                                 m->mun[i-1], m->mun[i]);
         double src = rnet[i] - m->G[i];
         if (i == m->iface_sheet_node && m->iface_trap_enable &&
             m->iface_trap_mode != 2) {
@@ -806,10 +851,10 @@ static double residual(const pvk_model* m, const double* u, double* r,
                          i == last_free || i == last_free2);
 
         /* ---- 空穴连续 ---- */
-        double jpR = m->mup[i+1] * m->Vt / hR *
-                     (pbuf[i] * bern(dpR) - pbuf[i+1] * bern(-dpR));
-        double jpL = m->mup[i] * m->Vt / hL *
-                     (pbuf[i-1] * bern(dpL) - pbuf[i] * bern(-dpL));
+        double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR,
+                                 m->mup[i], m->mup[i+1]);
+        double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL,
+                                 m->mup[i-1], m->mup[i]);
 
         /* ---- 有限表面复合（端点即半导体的裸结 deck）----
          * 端部第一个自由节点的**少子**边界通量改用 J_surf = S·(c-c0)，
@@ -1074,14 +1119,14 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
               + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
     }
-    double jnR = m->mun[i+1] * m->Vt / hR *
-                 (nbuf[i+1] * bern(dnR) - nbuf[i] * bern(-dnR));
-    double jnL = m->mun[i] * m->Vt / hL *
-                 (nbuf[i] * bern(dnL) - nbuf[i-1] * bern(-dnL));
-    double jpR = m->mup[i+1] * m->Vt / hR *
-                 (pbuf[i] * bern(dpR) - pbuf[i+1] * bern(-dpR));
-    double jpL = m->mup[i] * m->Vt / hL *
-                 (pbuf[i-1] * bern(dpL) - pbuf[i] * bern(-dpL));
+    double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR,
+                             m->mun[i], m->mun[i+1]);
+    double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL,
+                             m->mun[i-1], m->mun[i]);
+    double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR,
+                             m->mup[i], m->mup[i+1]);
+    double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL,
+                             m->mup[i-1], m->mup[i]);
     double src = rnet[i] - m->G[i];
     if (i == m->iface_sheet_node && m->iface_trap_enable &&
         m->iface_trap_mode != 2) {
@@ -1541,6 +1586,24 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
                     m->iface_dipole_layer = lay;
                 }
             }
+        }
+    }
+    /* opt-in（B15）：PVK_IFACE_MU_MODE=1(调和)/2(算术)；PVK_TE_VEL_CM_S=v_T。 */
+    m->iface_mu_mode = 0;
+    {
+        const char* env = getenv("PVK_IFACE_MU_MODE");
+        if (env && env[0]) {
+            int v = atoi(env);
+            if (v == 1 || v == 2) m->iface_mu_mode = v;
+        }
+    }
+    m->te_vel_cm_s = 0.0;
+    {
+        const char* env = getenv("PVK_TE_VEL_CM_S");
+        if (env && env[0]) {
+            char* end = NULL;
+            double v = strtod(env, &end);
+            if (end != env && isfinite(v) && v > 0.0) m->te_vel_cm_s = v;
         }
     }
 
@@ -2018,10 +2081,10 @@ static int terminal_currents(const pvk_model* m, const double* u,
                  + bo*(m->egs[i + 1] - m->egs[i])
                  + log(m->Nv[i] / m->Nv[i + 1]);
         }
-        double jn_e = m->mun[i + 1] * m->Vt / hR *
-                      (n1 * bern(dn) - n0 * bern(-dn));
-        double jp_e = m->mup[i + 1] * m->Vt / hR *
-                      (p0 * bern(dp) - p1 * bern(-dp));
+        double jn_e = edge_flux_n(m, i, n0, n1, dn,
+                                  m->mun[i], m->mun[i + 1]);
+        double jp_e = edge_flux_p(m, i, p0, p1, dp,
+                                  m->mup[i], m->mup[i + 1]);
         double jne = -jn_e * PVK_Q_C * 1000.0;
         double jpe = -jp_e * PVK_Q_C * 1000.0;
         if (e == 0 && m->srv[0] > 0.0) {
@@ -3085,10 +3148,10 @@ static void fill_fields(pvk_ctx* ctx, pvk_model* m, const double* u,
                  + bo*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
         }
         eedge[i] = -duR * Vt / hR;
-        double jn_e = m->mun[i+1] * Vt / hR *
-                      (nbuf[i+1] * bern(dn) - nbuf[i] * bern(-dn));
-        double jp_e = m->mup[i+1] * Vt / hR *
-                      (pbuf[i] * bern(dp) - pbuf[i+1] * bern(-dp));
+        double jn_e = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dn,
+                                  m->mun[i], m->mun[i+1]);
+        double jp_e = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dp,
+                                  m->mup[i], m->mup[i+1]);
         jne[i] = -jn_e * PVK_Q_C * 1000.0;   /* mA/cm² */
         jpe[i] = -jp_e * PVK_Q_C * 1000.0;
     }
