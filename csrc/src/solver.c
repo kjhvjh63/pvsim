@@ -1401,6 +1401,11 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
 
+    /* B24：逐节点掺杂剖面（opt-in）。启用且节点数匹配时 model_init 逐节点
+     * 优先用 profile；homo 缩放照旧。默认关闭时以下分支全不进，逐位不变。 */
+    int prof_on = (ctx->doping_prof_enable && ctx->doping_prof_nd &&
+                   ctx->doping_prof_na && ctx->doping_prof_n == n);
+
     /* opt-in（B2）：解析 PVK_IFACE_SRV="sn,sp[,layer];..."（未设=关）。
      * 每项 layer 缺省 0（首层与第二层之间）；sn/sp 任一 <=0 视为该项关闭。 */
     m->iface_srv_n = 0;
@@ -1537,8 +1542,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     double eg_C  = homo_lerp(Cb->Eg_eV,  eg_ref,  homo);
     double nc_C  = Cb->Nc_cm3 > 0 ? Cb->Nc_cm3 : 1.0;
     double nv_C  = Cb->Nv_cm3 > 0 ? Cb->Nv_cm3 : 1.0;
-    double Nd_C  = homo * C->Nd_cm3;
-    double Na_C  = homo * C->Na_cm3;
+    double Nd_C  = homo * (prof_on ? ctx->doping_prof_nd[0] : C->Nd_cm3);
+    double Na_C  = homo * (prof_on ? ctx->doping_prof_na[0] : C->Na_cm3);
     double u_neu_C = neutral_u(nc_C, nv_C, chi_C, eg_C, Nd_C, Na_C, Vt);
     m->U_ref = Vt * u_neu_C;
 
@@ -1549,8 +1554,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     double eg_A  = homo_lerp(Ab->Eg_eV,  eg_ref,  homo);
     double nc_A  = Ab->Nc_cm3 > 0 ? Ab->Nc_cm3 : 1.0;
     double nv_A  = Ab->Nv_cm3 > 0 ? Ab->Nv_cm3 : 1.0;
-    double Nd_A  = homo * A->Nd_cm3;
-    double Na_A  = homo * A->Na_cm3;
+    double Nd_A  = homo * (prof_on ? ctx->doping_prof_nd[n - 1] : A->Nd_cm3);
+    double Na_A  = homo * (prof_on ? ctx->doping_prof_na[n - 1] : A->Na_cm3);
     double u_neu_A = neutral_u(nc_A, nv_A, chi_A, eg_A, Nd_A, Na_A, Vt);
     m->psi_a = Vt * (u_neu_A - u_neu_C) + V_app;
 
@@ -1671,11 +1676,14 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
 
         double chi_i = homo_lerp(L->chi_eV, chi_ref, homo);
         double eg_i  = homo_lerp(L->Eg_eV,  eg_ref,  homo);
+        double Nd_i  = homo * (prof_on ? ctx->doping_prof_nd[i] : L->Nd_cm3);
+        double Na_i  = homo * (prof_on ? ctx->doping_prof_na[i] : L->Na_cm3);
         /* opt-in（B23）：Slotboom BGN。Eg_eff = Eg − ΔEg；χ_eff = χ + ASYMMETRY·ΔEg
          * （Atlas Eq 3-49，ASYMMETRY 默认 0.5 → Ec 降 ΔEg/2、Ev 升 ΔEg/2）。
          * 默认关时不进此分支，chi/eg 与旧路径逐位相同。 */
         if (m->bgn_enable) {
-            double Nnet = homo * fabs(L->Nd_cm3 - L->Na_cm3);
+            double Nnet = prof_on ? fabs(Nd_i - Na_i)
+                                  : homo * fabs(L->Nd_cm3 - L->Na_cm3);
             double dEg = bgn_slotboom_dEg(Nnet);
             chi_i += 0.5 * dEg;
             eg_i  -= dEg;
@@ -1709,8 +1717,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->trap_sp[i] = (L->trap_sig_p_cm2 > 0.0)
                         ? L->trap_sig_p_cm2 : 1e-15;
         m->trap_dg[i] = (L->trap_degen > 0.0) ? L->trap_degen : 1.0;
-        m->Nd[i]   = homo * L->Nd_cm3;
-        m->Na[i]   = homo * L->Na_cm3;
+        m->Nd[i]   = Nd_i;
+        m->Na[i]   = Na_i;
         /* opt-in（B23）：PVK_NI_FERMI=1 → FD 口径 ni（用 eg_eff，含 BGN）；
          * 默认 Boltzmann 口径，BGN 开时 eg_i 已含窄化（Eq 3-45 自动生效）。 */
         if (m->ni_fermi_enable)

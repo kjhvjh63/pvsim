@@ -111,6 +111,15 @@ struct pvk_ctx {
     double        ion_c0_cm3;
     double*       ion_c;
 
+    /* ── B24：逐节点掺杂剖面（opt-in，ABI 7 加法） ──
+     * doping_prof_nd/na 为 [doping_prof_n] cm⁻³，由 ctx 拥有；
+     * enable=0 时走层标量 Nd/Na，逐位同旧路径。pvk_build_mesh 重建时
+     * 释放并关闭；pvk_destroy 释放。 */
+    int           doping_prof_enable;
+    int           doping_prof_n;
+    double*       doping_prof_nd;
+    double*       doping_prof_na;
+
     /* ── 上次收敛解的 warm-start 标记 ──
      * fields[PSI/PHIN/PHIP] 在两次 solve_dc 之间保留，作为下一次
      * Newton 的初值；last_V_applied 用于按 ΔV 做线性外推。 */
@@ -150,6 +159,9 @@ void  pvk__release_cached_device(pvk_ctx* ctx);
  * 未启用或网格未建立时释放后置 NULL。由 pvk_build_mesh 与
  * pvk_set_ion_migration 调用；实现见 ion.c。 */
 void  pvk__ion_reset(pvk_ctx* ctx);
+
+/* B24：释放并关闭逐节点掺杂剖面（pvk_build_mesh 重建网格时调用）。 */
+void  pvk__doping_profile_reset(pvk_ctx* ctx);
 
 #ifdef __cplusplus
 }
