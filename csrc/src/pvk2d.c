@@ -79,6 +79,12 @@ struct pvk2d_ctx {
     /* Phase 2b：节点 active 掩码（NULL=全部 active，默认） */
     unsigned char *active;
 
+    /* B26：2D 异质界面 SRV（opt-in，默认 iface_srv_n=0 关闭） */
+    int iface_srv_n;
+    int iface_srv_row[8];
+    double iface_srv_sn[8];
+    double iface_srv_sp[8];
+
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
 
@@ -159,6 +165,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->ion_c);
     F(c->Yn_frz); F(c->Zp_frz);
     F(c->active);
+    c->iface_srv_n = 0;
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -823,6 +830,43 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                 jadd(c, N + i, N + i,
                      -q * c->top_srv * c->dxw[i % nx]
                      * (g * c->ni[i] + (c->ni[i] * Yn[i] - c->n0s[i]) * dgyn));
+        }
+    }
+
+    /* B26：2D 异质界面 SRV（opt-in，默认 iface_srv_n=0 不走）。仿 1D
+     * PVK_IFACE_SRV mode1：U 取该行节点（窄带隙侧）自身 n,p,ni，面复合按
+     * face 面积 dxw 进电子/空穴连续性残差（±q·U·dxw），不进 Poisson。 */
+    if (!c->poisson_only && c->iface_srv_n > 0) {
+        int kk;
+        for (kk = 0; kk < c->iface_srv_n; ++kk) {
+            int row = c->iface_srv_row[kk];
+            double sn = c->iface_srv_sn[kk], sp = c->iface_srv_sp[kk];
+            int i0, i1, ii;
+            if (!(sn > 0.0) || !(sp > 0.0)) continue;
+            if (row < 0 || row >= c->ny) continue;
+            i0 = row * nx; i1 = i0 + nx;
+            for (ii = i0; ii < i1; ++ii) {
+                double ni, n, p, dnp, den, U, dUdn, dUp, A;
+                if (c->active && !c->active[ii]) continue;
+                if (row_is_cons(c, 1, ii) || row_is_cons(c, 2, ii)) continue;
+                ni = c->ni[ii]; n = ni * Yn[ii]; p = ni * Zp[ii];
+                dnp = n * p - ni * ni;
+                den = (p + ni) / sp + (n + ni) / sn;
+                if (!(den > 0.0)) continue;
+                U = dnp / den;
+                if (!isfinite(U)) continue;
+                A = c->dxw[ii % nx];
+                R[N + ii]     -= q * U * A;
+                R[2 * N + ii] += q * U * A;
+                if (with_jac) {
+                    dUdn = (p * den - dnp / sn) / (den * den);
+                    dUp  = (n * den - dnp / sp) / (den * den);
+                    jadd(c, N + ii, N + ii, -q * A * dUdn * ni);
+                    jadd(c, N + ii, 2 * N + ii, -q * A * dUp * ni);
+                    jadd(c, 2 * N + ii, N + ii, q * A * dUdn * ni);
+                    jadd(c, 2 * N + ii, 2 * N + ii, q * A * dUp * ni);
+                }
+            }
         }
     }
 
@@ -1729,7 +1773,7 @@ int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
 
 unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
-                      PVK2D_CAP_ACTIVE);
+                      PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -1916,6 +1960,35 @@ int pvk2d_set_active(pvk2d_ctx* c, const unsigned char* active) {
         c->active = (unsigned char*)pvk2d_alloc((size_t)c->N);
         if (!c->active) return PVK_EMEM;
         for (i = 0; i < c->N; ++i) c->active[i] = active[i] ? 1 : 0;
+    }
+    c->have_state = 0;
+    c->need_seed = 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_iface_srv(pvk2d_ctx* c, int n, const int* rows,
+                        const double* sn, const double* sp) {
+    int k;
+    if (!c || !c->psi) return PVK_EAPI;       /* 须先 set_mesh */
+    if (n < 0 || n > 8) {
+        pvk2d_seterr(c, "iface_srv n out of range");
+        return PVK_EINVAL;
+    }
+    if (n > 0 && (!rows || !sn || !sp)) return PVK_EINVAL;
+    for (k = 0; k < n; ++k) {
+        if (rows[k] < 0 || rows[k] >= c->ny) {
+            pvk2d_seterr(c, "iface_srv row out of range");
+            return PVK_EINVAL;
+        }
+        if (!(sn[k] > 0.0) || !(sp[k] > 0.0) ||
+            !isfinite(sn[k]) || !isfinite(sp[k]))
+            return PVK_EINVAL;
+    }
+    c->iface_srv_n = n;
+    for (k = 0; k < n; ++k) {
+        c->iface_srv_row[k] = rows[k];
+        c->iface_srv_sn[k] = sn[k];
+        c->iface_srv_sp[k] = sp[k];
     }
     c->have_state = 0;
     c->need_seed = 0;

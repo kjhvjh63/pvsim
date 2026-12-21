@@ -194,6 +194,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_INIT_MODE  (1u << 0)   /* pvk2d_set_init_mode 可用 */
 #define PVK2D_CAP_SET_STATE  (1u << 1)   /* pvk2d_set_state 可用 */
 #define PVK2D_CAP_ACTIVE     (1u << 2)   /* pvk2d_set_active 可用 */
+#define PVK2D_CAP_IFACE_SRV  (1u << 3)   /* pvk2d_set_iface_srv 可用（B26） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -220,6 +221,17 @@ PVK_API int pvk2d_set_active(pvk2d_ctx* ctx, const unsigned char* active);
 PVK_API int pvk2d_set_state(pvk2d_ctx* ctx,
                             const double* psi, const double* Yn,
                             const double* Zp);
+
+/* B26（ABI 加法）：2D 异质界面 SRV（opt-in，默认关）。
+ * n 条界面；每条 row = 界面窄带隙侧节点行号（0..ny-1，节点 idx=row*nx+i），
+ * sn/sp = 电子/空穴面复合速度 cm/s（>0）。
+ *   U = (n·p − ni²)/[(p+ni)/sp + (n+ni)/sn]   [cm⁻²s⁻¹]
+ * 取该行节点自身的 n,p,ni（仿 1D PVK_IFACE_SRV mode1），按 face 面积
+ * dxw[i] 计入该节点电子/空穴连续性残差（∓q·U·dxw）。
+ * n=0 清除（默认）。须在 set_mesh 之后调用；调用后内部状态失效
+ * （下次 equilibrium/solve 重建；平衡时 n·p=ni² ⇒ U=0 细致平衡成立）。 */
+PVK_API int pvk2d_set_iface_srv(pvk2d_ctx* ctx, int n, const int* rows,
+                                const double* sn, const double* sp);
 
 #ifdef __cplusplus
 }
