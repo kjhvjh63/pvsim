@@ -50,6 +50,8 @@ class Layer(ct.Structure):
         ("trap_sig_n_cm2", CDouble),
         ("trap_sig_p_cm2", CDouble),
         ("trap_degen",     CDouble),
+        ("defect_log_qp",  PPDouble),  # ABI 8：正俘获电荷 log10(P_t)，NULL=关闭
+        ("defect_log_qn",  PPDouble),  # ABI 8：负俘获电荷 log10(N_t)，NULL=关闭
     ]
 
     def __repr__(self):
@@ -199,6 +201,8 @@ def layer_from_spec(spec: "LayerSpec") -> Layer:  # type: ignore[name-defined]
         defect_log_n=ct.cast(None, PPDouble),
         defect_log_p=ct.cast(None, PPDouble),
         defect_log_t=ct.cast(None, PPDouble),
+        defect_log_qp=ct.cast(None, PPDouble),
+        defect_log_qn=ct.cast(None, PPDouble),
         trap_kind=int(getattr(spec, "trap_kind", 0) or 0),
         trap_Nt_cm3=float(getattr(spec, "trap_Nt_cm3", 0.0) or 0.0),
         trap_Et_eV=float(getattr(spec, "trap_Et_eV", 0.0) or 0.0),
@@ -218,7 +222,17 @@ def layer_from_spec(spec: "LayerSpec") -> Layer:  # type: ignore[name-defined]
             obj.defect_log_n = ln.ctypes.data_as(PPDouble)
             obj.defect_log_p = lp.ctypes.data_as(PPDouble)
             obj.defect_log_t = lt.ctypes.data_as(PPDouble)
-            obj._defect_arrays = (ln, lp, lt)
+            keep = [ln, lp, lt]
+            qp_raw = tbl.get("logQP")
+            qn_raw = tbl.get("logQN")
+            if qp_raw is not None and qn_raw is not None:
+                qp = np.ascontiguousarray(qp_raw, dtype=float).reshape(-1)
+                qn = np.ascontiguousarray(qn_raw, dtype=float).reshape(-1)
+                if qp.size == ng * ng and qn.size == ng * ng:
+                    obj.defect_log_qp = qp.ctypes.data_as(PPDouble)
+                    obj.defect_log_qn = qn.ctypes.data_as(PPDouble)
+                    keep.extend([qp, qn])
+            obj._defect_arrays = tuple(keep)
     return obj
 
 

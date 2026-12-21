@@ -17,7 +17,7 @@ from typing import Optional, Union
 from . import structs as st
 
 
-PVK_ABI_VERSION = 7  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
+PVK_ABI_VERSION = 8  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
 ERROR_CODES = {
     0: "PVK_OK",
     1: "PVK_EINVAL",
