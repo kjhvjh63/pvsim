@@ -431,7 +431,8 @@ class Simulator:
             bulk_trap_slab: Optional[Tuple[int, ...]] = None,
             contact_mode: int = 0,
             continuation: Optional[Any] = None,
-            rescue: bool = False) -> SimResult:
+            rescue: bool = False,
+            doping_profile: Optional[Any] = None) -> SimResult:
         """按 ``spec.sweep`` 的偏压网格逐点求解，返回 ``SimResult``。
 
         致命配置错误在碰内核之前就以 ``SpecError`` 抛出；warning 级
@@ -466,6 +467,12 @@ class Simulator:
         ``rescue=True`` 打开内核失败点救援（opt-in，默认关闭；需 DLL
         含 pvk_set_rescue）。失败点用欧姆接触高偏压锚点 + 目标接触
         重试，接到与两侧衔接的连续支；最终解仍在目标 contact_mode 下收敛。
+
+        ``doping_profile``（B24，opt-in，默认 None 逐位不变）设置逐节点
+        Nd/Na 剖面：可为可调用对象 ``fn(x_nm: np.ndarray) -> (nd, na)``
+        （在 build_mesh 及现有 setter 之后、得到 x_nm 后调用），或直接
+        ``(nd, na)`` 数组对；两数组长度必须都等于节点数（校验后经
+        pvk_set_doping_profile 生效于整个扫描）。启用后节点掺杂优先于层标量。
         """
         fatal, warnings = spec.validate_notes()
         if fatal:
@@ -525,6 +532,22 @@ class Simulator:
                 raise RuntimeError(f"内核建出的网格只有 {n_node} 个节点")
 
             x_nm = np.asarray(self.lib.get_x(ctx, n_node), dtype=float) * 1e7
+            if doping_profile is not None:
+                prof = (doping_profile(x_nm) if callable(doping_profile)
+                        else doping_profile)
+                try:
+                    nd_p, na_p = prof
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "doping_profile 需为 (nd, na) 数组对或返回二者的可调用对象"
+                    ) from exc
+                nd_p = np.asarray(nd_p, dtype=float)
+                na_p = np.asarray(na_p, dtype=float)
+                if nd_p.shape != (n_node,) or na_p.shape != (n_node,):
+                    raise ValueError(
+                        f"doping_profile 长度需等于节点数 {n_node}"
+                        f"（nd={nd_p.shape}, na={na_p.shape}）")
+                self.lib.set_doping_profile(ctx, nd_p, na_p)
             arrays = {name: np.empty((n_pts, n_node), dtype=float)
                       for name in names}
 

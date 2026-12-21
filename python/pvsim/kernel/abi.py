@@ -120,6 +120,16 @@ def bind_signatures(lib: ct.CDLL) -> None:
             ct.POINTER(ct.c_int), ct.POINTER(ct.c_double)]
         _export.restype = ct.c_int
 
+    # B24：逐节点掺杂剖面（ABI 7 加法符号，旧 DLL 可以没有）
+    try:
+        _dopset = lib.pvk_set_doping_profile
+    except AttributeError:
+        _dopset = None
+    if _dopset is not None:
+        _dopset.argtypes = [ct.c_void_p, ct.c_int,
+                            ct.POINTER(ct.c_double), ct.POINTER(ct.c_double)]
+        _dopset.restype = ct.c_int
+
     # ABI 7-lite：固定界面 sheet，旧 DLL 可以没有
     try:
         _sheet = lib.pvk_set_iface_sheet
@@ -490,6 +500,22 @@ class PvkLib:
         arr = (ct.c_double * len(vals))(*vals)
         rc = fn(ctx, len(vals), arr)
         self._check(ctx, rc, "set_ion_profile")
+
+    # ── 逐节点掺杂剖面（B24，ABI 7 加法符号） ─────────────────────
+    def set_doping_profile(self, ctx: int, nd_cm3, na_cm3) -> None:
+        """设置逐节点 Nd/Na 剖面（cm⁻³；长度相等且 >0，需在 build_mesh
+        之后调用且长度 == node_count）。深拷贝保存在 ctx；再次调用替换。"""
+        fn = getattr(self._lib, "pvk_set_doping_profile", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_doping_profile，需重新构建内核")
+        nd = [float(v) for v in nd_cm3]
+        na = [float(v) for v in na_cm3]
+        if len(nd) != len(na) or len(nd) == 0:
+            raise ValueError("nd_cm3/na_cm3 长度需相等且 >0")
+        arr_nd = (ct.c_double * len(nd))(*nd)
+        arr_na = (ct.c_double * len(na))(*na)
+        rc = fn(ctx, len(nd), arr_nd, arr_na)
+        self._check(ctx, rc, "set_doping_profile")
 
     def get_ion_profile(self, ctx: int, n: int) -> list[float]:
         """导出节点离子浓度（cm⁻³）。"""

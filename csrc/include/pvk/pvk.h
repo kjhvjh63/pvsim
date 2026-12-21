@@ -97,6 +97,18 @@ PVK_API int pvk_export_model(pvk_ctx* ctx, int n_cap,
                              double* ni, double* Nd, double* Na,
                              double* hc, int* node_layer, double* u_ref);
 
+/* B24：逐节点掺杂剖面（opt-in，ABI 7 加法符号，旧 DLL 可缺省）。
+ * 在 pvk_build_mesh 之后调用：n 必须严格等于 pvk_node_count(ctx)
+ * （网格未建返回 PVK_EAPI；n 不等、指针为 NULL、值非有限或 <0 返回
+ * PVK_EINVAL）。n==0 且 Nd_cm3/Na_cm3 均为 NULL 表示清除/关闭并回到
+ * 层标量（PVK_OK）。setter 深拷贝保存，再次调用替换旧数组；启用后
+ * model_init 逐节点 Nd/Na 优先于层标量（仍乘 homo 保持 homotopy 一致），
+ * BGN 的 Nnet 与边界 U_ref/psi_a 同口径。修改清 warm-start；
+ * pvk_build_mesh 重建网格时释放并关闭（节点数可能变，需重新 set）。 */
+PVK_API int pvk_set_doping_profile(pvk_ctx* ctx, int n,
+                                   const double* Nd_cm3,
+                                   const double* Na_cm3);
+
 /* ABI 7-lite：固定界面面电荷（层间 sheet）。
  * N_it_cm2 为净面密度 (#/cm²)，负值 = 受主型负电荷；layer 是界面
  * 左侧层号（0 起，界面在 layer 与 layer+1 之间）。layer<0 或 N=0

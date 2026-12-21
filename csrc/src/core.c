@@ -149,6 +149,11 @@ PVK_API void pvk_destroy(pvk_ctx* ctx) {
     /* ABI 7：离子浓度数组（ctx 拥有） */
     pvk__free(ctx->ion_c);
     ctx->ion_c = NULL;
+    /* B24：逐节点掺杂剖面（ctx 拥有） */
+    pvk__free(ctx->doping_prof_nd);
+    pvk__free(ctx->doping_prof_na);
+    ctx->doping_prof_nd = NULL;
+    ctx->doping_prof_na = NULL;
 
     /* state fields */
     for (int i = 0; i < PVK_FIELD_COUNT; i++) {
@@ -343,5 +348,65 @@ PVK_API int pvk_set_rescue(pvk_ctx* ctx, int mode) {
     if (!ctx) return PVK_EINVAL;
     if (mode != 0 && mode != 1) return PVK_EINVAL;
     ctx->rescue_enable = mode;
+    return PVK_OK;
+}
+
+/* B24：逐节点掺杂剖面（opt-in，ABI 7 加法符号；见 pvk.h 注释）。 */
+void pvk__doping_profile_reset(pvk_ctx* ctx) {
+    if (!ctx) return;
+    pvk__free(ctx->doping_prof_nd);
+    pvk__free(ctx->doping_prof_na);
+    ctx->doping_prof_nd = NULL;
+    ctx->doping_prof_na = NULL;
+    ctx->doping_prof_n = 0;
+    ctx->doping_prof_enable = 0;
+}
+
+PVK_API int pvk_set_doping_profile(pvk_ctx* ctx, int n,
+                                   const double* Nd_cm3,
+                                   const double* Na_cm3) {
+    if (!ctx) return PVK_EINVAL;
+    if (n == 0 && Nd_cm3 == NULL && Na_cm3 == NULL) {
+        pvk__doping_profile_reset(ctx);
+        ctx->have_solution = 0;
+        ctx->last_J = 0.0;
+        return PVK_OK;
+    }
+    if (ctx->mesh.n_node < 3 || !ctx->mesh.x || !ctx->mesh.node_layer) {
+        pvk__set_error(ctx, PVK_EAPI,
+                       "doping profile: mesh not built (call pvk_build_mesh first)");
+        return PVK_EAPI;      /* 网格尚未建立：先 pvk_build_mesh */
+    }
+    int nn = ctx->mesh.n_node;
+    if (n != nn || !Nd_cm3 || !Na_cm3) {
+        pvk__set_error(ctx, PVK_EINVAL,
+                       "doping profile: n=%d != node_count=%d or NULL array", n, nn);
+        return PVK_EINVAL;
+    }
+    for (int i = 0; i < nn; i++) {
+        if (!isfinite(Nd_cm3[i]) || !isfinite(Na_cm3[i]) ||
+            Nd_cm3[i] < 0.0 || Na_cm3[i] < 0.0) {
+            pvk__set_error(ctx, PVK_EINVAL,
+                           "doping profile: node %d value not finite or < 0", i);
+            return PVK_EINVAL;
+        }
+    }
+    double* nd = (double*)pvk__malloc(sizeof(double) * (size_t)nn);
+    double* na = (double*)pvk__malloc(sizeof(double) * (size_t)nn);
+    if (!nd || !na) {
+        pvk__free(nd); pvk__free(na);
+        pvk__set_error(ctx, PVK_EMEM, "doping profile: out of memory");
+        return PVK_EMEM;
+    }
+    memcpy(nd, Nd_cm3, sizeof(double) * (size_t)nn);
+    memcpy(na, Na_cm3, sizeof(double) * (size_t)nn);
+    pvk__free(ctx->doping_prof_nd);
+    pvk__free(ctx->doping_prof_na);
+    ctx->doping_prof_nd = nd;
+    ctx->doping_prof_na = na;
+    ctx->doping_prof_n = nn;
+    ctx->doping_prof_enable = 1;
+    ctx->have_solution = 0;   /* 固定电荷变了，旧解不能当暖启动 */
+    ctx->last_J = 0.0;
     return PVK_OK;
 }

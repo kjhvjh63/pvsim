@@ -238,6 +238,8 @@ PVK_API int pvk_build_mesh(pvk_ctx* ctx, const pvk_device* dev) {
 
     /* ABI 7：网格重建后按新节点数重建离子浓度（层外 0，初始 c0） */
     pvk__ion_reset(ctx);
+    /* B24：节点数可能变化，逐节点掺杂剖面释放并关闭（需重新 set） */
+    pvk__doping_profile_reset(ctx);
 
     pvk__log(ctx, PVK_LOG_INFO, "pvk_build_mesh: mesh built");
     return PVK_OK;
