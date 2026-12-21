@@ -1245,3 +1245,85 @@ Atlas no_ss 0.4408 的一半）；**体相复合不是 600 nm 主要损失**（G
   no_ss 0.0208/0.0585、ss 0.0146/0.0410），ny=10 的 400–450 Atlas 点标为粗网格不可用；内核（S=∞ /
   s=5e5）无需再调，S=∞ 1600 失败仍记 known 网格/边界层病态。
 
+## 23. B23：FD 的 ni.fermi 与 bgn（opt-in `PVK_NI_FERMI` / `PVK_BGN`，默认关）（2026-12-21，分支 dir1/solarex04-kernel-b23）
+
+- 构建：`csrc/build-b23/libpvk.dll`，md5 `e117757ff6b019bf5ccc8a8b70d56e51`；门禁日志 `csrc/build-b23/`：
+  `deck_baseline_gate` 38/38 全 +0.000、`run_all_benchmarks` 37/37 PASS；默认不设新 env 与 build-cleanup
+  逐位一致（mup=50 回归：FD=0 0.1929/imb 0.055%，FD=1 0.1928/imb 0.871%，与 B10 完全相同）；无 ABI 改动。
+- 口径：build-b23 DLL、platform 材料库 ingap=2450/125（`parse_deck_text(load_library())` 直接得，未内存改
+  mun/mup）、floor=1e-14、E1=1e-2、nodes=800、φ=1e17、v_stop=0、coherent=True；EQE_anode(imb%)；
+  600/650 nm，SRV off 与 SRV mode1 5e5。
+
+### 23.1 Atlas 手册口径（5.30.0.R `atlas_users1.pdf`）
+
+- **NI.FERMI**（p112 §3.2.3，Eq 3-27/3-28；MODELS 表 p1454 默认 False、p1465）：“Specifying the
+  NI.FERMI parameter … calculate nie using Fermi-Dirac statistics”、“Includes the effects of Fermi
+  statistics into the calculation of the intrinsic concentration in expressions for SRH recombination”。
+  即 ni 由 FD 载流子统计（n=Nc·F1/2(η), p=Nv·F1/2(−Eg/kT−η)）求本征解 n=p 得到。
+- **BGN**（p115–116 §3.2.9，Eq 3-45/3-46/3-47/3-48/3-49；Table 3-3；MATERIAL 表 p1320–1321）：
+  nie² = ni²·exp(ΔEg/kT)（Eq 3-45）；
+  ΔEg(N) = BGN.E·[ ln(N/BGN.N) + sqrt(ln(N/BGN.N)² + BGN.C) ]（Eq 3-46，Slotboom）；
+  默认 BGN.E=9.0×10⁻³ eV、BGN.N=1.0×10¹⁷ cm⁻³、BGN.C=0.5；
+  χeff = χ + ASYMMETRY·ΔEg（Eq 3-49），ASYMMETRY 默认 **0.5**（p1319 表 / p1361 说明：乘以 ΔEg 施加到
+  导带边 → Ec 降 ½ΔEg、Ev 升 ½ΔEg）；En/Ep 改为 ∇(ψ ± (kT/q)ln nie)（Eq 3-47/3-48）。
+  N 的定义：手册 p115 写 “doping concentration, N”（UBGN p117 明说净掺杂；Bennett/del Alamo p117 写总掺杂）；
+  内核取 **N=|Nd−Na|（净掺杂，经 homo 同步缩放）**；solarex04 每层单掺杂，净=总。
+
+### 23.2 实现（solver.c，env-gated opt-in，默认 0 → 旧路径逐位不变）
+
+- `PVK_NI_FERMI=1`：`ni_fd_intrinsic(Nc,Nv,egs)` 二分求 Nc·fd_half(η)=Nv·fd_half(−egs−η) 的 η_i，
+  ni=√(n(η_i)·p(η_i))（用现有 fd_half，与 PVK_FD 一致）。
+- `PVK_BGN=1`：`bgn_slotboom_dEg(N)` 按 Eq 3-46；每节点 `eg_eff=eg−ΔEg`、`chi_eff=chi+0.5·ΔEg`，
+  写入 `chi/Eg/chis/egs`（Nc/Nv 不变）；SG 的 dn/dp 直接取 `chis/egs` 之差 ⇒ Δχeff/ΔEgeff 自动进入
+  Boltzmann 与 FD 两条通量式，平衡零电流/细致平衡保持（np=NcNv·exp(−eg_eff/kT)=nie²）。
+- ni：Boltzmann 用 √(NcNv)·exp(−eg_eff/2Vt)（即 Eq 3-45 的 nie）；`PVK_NI_FERMI=1` 改用 `ni_fd_intrinsic`
+  （Eg 取 eg_eff，BGN+FD 叠加一致）。`m->ni[i]` 为唯一 ni 数组（SRH/辐射/陷阱/端面 SRV/界面 SRV 同口径；
+  Atlas NI.FERMI 只点名 SRH ni，这里全口径统一）。CB/VB 导出用 `chi/Eg`，自然含 BGN 移位。
+- 平衡/解合法性：所有工况 equilibrium homotopy 正常、V=0 亮态 nok=1/1（暗态已知收敛地板不测）。
+
+### 23.3 ni 数字（300 K；build-b23 `pvk_export_model` 实测，节点 500/1100/5000 nm）
+
+| 层 | N (cm⁻³) | ΔEg (eV) | Eg_eff (eV) | ni Boltzmann | ni FD | FD/boltz−1 | BGN ni（×倍） | BGN ni FD 相对差 |
+|---|---|---|---|---|---|---|---|---|
+| InGaP | 8e17 | 0.0385 | 1.852 | 417.7005 | 417.7005 | −1.1e-16 | 879.23（×2.105） | −1.1e-16 |
+| Ge n | 6e18 | 0.0742 | 0.589 | 1.73755e13 | 1.73755e13 | −1.07e-6 | 7.30395e13（×4.204） | −4.5e-6 |
+| Ge p | 8.5e17 | 0.0395 | 0.623 | 1.73755e13 | 1.73755e13 | −1.07e-6 | 3.73340e13（×2.149） | −2.3e-6 |
+
+→ **ni.fermi 影响极小**（InGaP 与 Boltzmann 双精度相同；Ge 仅 −1.1e-6，BGN 后 −4.5e-6，均远小于其它项）；
+BGN 把 ni 放大 2.1–4.2×（Ge n 层最强）。
+
+### 23.4 组合结果（EQE_anode，imb%；全组 nok=1/1，7 组合）
+
+| λ / SRV | 量 | base | FD | FD+NI_FERMI | FD+BGN | FD+NI_FERMI+BGN | BOLTZ+BGN | BOLTZ+NI_FERMI |
+|---|---|---|---|---|---|---|---|---|
+| 600 off | EQE (imb) | 0.2121 (0.048%) | 0.2118 (0.748%) | 0.2118 (0.748%) | 0.2121 (0.595%) | 0.2121 (0.594%) | 0.2147 (0.069%) | 0.2121 (0.048%) |
+| 600 off | P(1000)/P(997.33) | 1.380e6/2.040e9 | 1.359e6/1.968e9 | 同 FD | 1.361e6/1.817e9 | 同 FD+BGN | 1.378e6/1.901e9 | 同 base |
+| 600 off | dPHIP / JP_edge | 1.0229 / -2.7442 | 1.0326 / -2.7162 | 同 FD | 1.0556 / -2.7670 | 同 FD+BGN | 1.0483 / -2.7907 | 同 base |
+| 650 off | EQE (imb) | 0.5282 (0.302%) | 0.5276 (0.216%) | 0.5276 (0.216%) | 0.5302 (0.652%) | 0.5302 (0.652%) | 0.5306 (0.704%) | 0.5282 (0.302%) |
+| 650 off | P(1000)/P(997.33) | 1.927e5/2.842e8 | 1.903e5/2.750e8 | 同 FD | 1.891e5/2.520e8 | 同 FD+BGN | 1.908e5/2.627e8 | 同 base |
+| 650 off | dPHIP / JP_edge | 0.9583 / -0.4509 | 0.9680 / -0.4482 | 同 FD | 0.9920 / -0.4524 | 同 FD+BGN | 0.9849 / -0.4543 | 同 base |
+| 600 SRV5e5 | EQE (imb) | 0.1617 (0.820%) | 0.1658 (0.952%) | 0.1658 (0.952%) | 0.1714 (0.062%) | 0.1702 (0.739%) | 0.1688 (0.087%) | 0.1617 (0.820%) |
+| 650 SRV5e5 | EQE (imb) | 0.4408 (0.394%) | 0.4489 (0.247%) | 0.4489 (0.247%) | 0.4584 (0.563%) | 0.4584 (0.563%) | 0.4524 (0.536%) | 0.4408 (0.394%) |
+
+- FD 单独：600/650 off −0.14%/−0.11%；SRV5e5 +2.5%/+1.8%（与 B10 的 ~0.1–3% 同量级）。
+- BGN（叠在 FD 上）：off 600 0.0%（FD −0.14% 与 BGN +0.14% 抵消）、650 +0.38%；SRV5e5 600 +3.4%
+  （0.1658→0.1714）、650 +2.1%；Boltzmann+BGN：600 off +1.23%、SRV5e5 +4.4%，650 off +0.45%、SRV5e5
+  +2.6% → 全组合 |ΔEQE| ≤ 6%（含 FD+BGN vs base SRV5e5 600：+6.0%）。
+- NI_FERMI：与同口径（FD 或无 FD）逐位/4 位小数相同；唯一可见差 600 SRV5e5 的 FD+BGN 0.1714 vs
+  FD+NI_FERMI+BGN 0.1702（ni 相对差 ~4.5e-6，属 E1 tol=1e-2 下两条收敛轨迹的接受残差，imb 0.06% vs
+  0.74%，非物理效应）。
+- 指标：BGN 让 dPHIP_R 略升（600 off 1.0229→1.0556、650 off 0.9583→0.9920，仍远低于 Atlas 1.18）；
+  P(1000) 基本不动（~1.36e6）；P(997.33) 降 ~11–15%；JP_edge 变化 <2%。
+- 对 B3 预估（FD/BGN 影响几个%～15%）：实测 FD −0.1%～+2.5%、BGN ≤ +4.4%、FD+BGN 合计 ≤ +6%——
+  处于预估下沿（“几个%”），不能解释 B17–B22 后的剩余差异（600 no_ss 仅差 ~5%、500–650 已 88–102%）。
+
+### 23.5 结论与下一步
+
+- `PVK_NI_FERMI` 与 `PVK_BGN` 已按 Atlas 5.30.0.R 手册实现为 opt-in（默认关，逐位不变，无 ABI 改动）：
+  ni.fermi 在 solarex04 上差异 ≤4.5e-6（非简并，可忽略）；Slotboom BGN 使 ni 放大 2.1–4.2×、带隙窄化
+  38.5/74.2/39.5 meV（InGaP/Ge n/Ge p），EQE 最多 +6%（SRV on 600），收敛保持 nok=1/1，细致平衡一致。
+- 清理/默认：两开关建议保持 opt-in（不默认开；FD 原型同样）；BGN 可作后续高掺杂简并 deck 的研究开关。
+- 下一步建议（一句话）：B23 不改默认口径，B1–B22 的对标结论不变；如需继续，转向平台侧把已验收的
+  solarex04 1D 等价口径（全宽 ny≥50 基准 + 顶 S_eff/界面 s.s 定标 + 2450/125）落成 preset/文档，
+  内核侧升级 FD∪ni.fermi∪BGN 留作 backlog。
+
