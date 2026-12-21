@@ -32,6 +32,8 @@ typedef struct {
     int          sig_nodes;
     double       sig_refine;
     double       sig_total_nm;
+    double       sig_h_l;    /* opt-in B9：异质界面左/右侧首格覆盖 (cm, 0=未设) */
+    double       sig_h_r;
 } pvk_mesh;
 
 typedef struct {
