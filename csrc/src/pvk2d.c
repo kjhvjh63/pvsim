@@ -85,6 +85,9 @@ struct pvk2d_ctx {
     double iface_srv_sn[8];
     double iface_srv_sp[8];
 
+    /* B28：带状 LU 直接解兜底（opt-in，默认 0 关） */
+    int banded;
+
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
 
@@ -1184,6 +1187,90 @@ static double pvk2d_lin_rel(pvk2d_ctx* c, const double* x) {
     return sqrt(num / fmax(den, 1e-300));
 }
 
+/* B28（opt-in pvk2d_set_banded，默认关）：节点交错序（3*i+blk）下的带状 LU
+ * 直接解（部分主元）。张量网格上每节点只连 i±1 / i±nx → 半带宽
+ * bw ≈ 3*nx+2（solarex04 nx=11 → bw=35，n3=9735），O(n·bw²) ≈ 2e7 次运算。
+ * Krylov（ILU0-BiCGSTAB/GMRES）停止后作精确 Newton 方向兜底。
+ * 成功返回 0，c->du 为旧序解。 */
+static int pvk2d_banded_solve(pvk2d_ctx* c) {
+    int n3 = c->n3, N = c->N, r, p, i, j, k, bw = 0, ld, ret = -1;
+    int *perm = NULL, *ipiv = NULL;
+    double *AB = NULL, *b = NULL, *x = NULL;
+    perm = (int*)pvk2d_alloc(sizeof(int) * (size_t)n3);
+    ipiv = (int*)pvk2d_alloc(sizeof(int) * (size_t)n3);
+    if (!perm || !ipiv) { free(perm); free(ipiv); return -1; }
+    for (r = 0; r < n3; ++r) perm[r] = 3 * (r % N) + (r / N);
+    for (r = 0; r < n3; ++r)
+        for (p = c->rowptr[r]; p < c->rowptr[r + 1]; ++p) {
+            int d = perm[c->col[p]] - perm[r];
+            if (d < 0) d = -d;
+            if (d > bw) bw = d;
+        }
+    ld = 3 * bw + 1;          /* LAPACK 式：offset = i - j + 2*bw ∈ [0,3bw] */
+    AB = (double*)pvk2d_alloc(sizeof(double) * (size_t)ld * (size_t)n3);
+    b = (double*)pvk2d_alloc(sizeof(double) * (size_t)n3);
+    x = (double*)pvk2d_alloc(sizeof(double) * (size_t)n3);
+    if (!AB || !b || !x) goto done;
+    for (r = 0; r < n3; ++r) b[perm[r]] = c->rhs[r];
+    for (r = 0; r < n3; ++r)
+        for (p = c->rowptr[r]; p < c->rowptr[r + 1]; ++p) {
+            int ci = perm[r], cj = perm[c->col[p]];
+            AB[(size_t)cj * ld + (ci - cj + 2 * bw)] = c->val[p];
+        }
+    for (k = 0; k < n3; ++k) {
+        int imax = k + bw, jmax = k + 2 * bw, prow = k;
+        double pmax, piv;
+        if (imax > n3 - 1) imax = n3 - 1;
+        if (jmax > n3 - 1) jmax = n3 - 1;
+        pmax = fabs(AB[(size_t)k * ld + 2 * bw]);
+        for (i = k + 1; i <= imax; ++i) {
+            double v = fabs(AB[(size_t)k * ld + (i - k + 2 * bw)]);
+            if (v > pmax) { pmax = v; prow = i; }
+        }
+        if (!(pmax > 1e-300)) goto done;
+        ipiv[k] = prow;
+        if (prow != k) {
+            for (j = k; j <= jmax; ++j) {
+                double t = AB[(size_t)j * ld + (k - j + 2 * bw)];
+                AB[(size_t)j * ld + (k - j + 2 * bw)] =
+                    AB[(size_t)j * ld + (prow - j + 2 * bw)];
+                AB[(size_t)j * ld + (prow - j + 2 * bw)] = t;
+            }
+        }
+        piv = AB[(size_t)k * ld + 2 * bw];
+        for (i = k + 1; i <= imax; ++i) {
+            double f = AB[(size_t)k * ld + (i - k + 2 * bw)] / piv;
+            AB[(size_t)k * ld + (i - k + 2 * bw)] = f;
+            if (f == 0.0) continue;
+            for (j = k + 1; j <= jmax; ++j)
+                AB[(size_t)j * ld + (i - j + 2 * bw)] -=
+                    f * AB[(size_t)j * ld + (k - j + 2 * bw)];
+        }
+    }
+    for (k = 0; k < n3; ++k) {
+        int imax = k + bw;
+        if (imax > n3 - 1) imax = n3 - 1;
+        if (ipiv[k] != k) {
+            double t = b[k]; b[k] = b[ipiv[k]]; b[ipiv[k]] = t;
+        }
+        for (i = k + 1; i <= imax; ++i)
+            b[i] -= AB[(size_t)k * ld + (i - k + 2 * bw)] * b[k];
+    }
+    for (k = n3 - 1; k >= 0; --k) {
+        int jmax = k + 2 * bw;
+        double sv = b[k];
+        if (jmax > n3 - 1) jmax = n3 - 1;
+        for (j = k + 1; j <= jmax; ++j)
+            sv -= AB[(size_t)j * ld + (k - j + 2 * bw)] * x[j];
+        x[k] = sv / AB[(size_t)k * ld + 2 * bw];
+    }
+    for (r = 0; r < n3; ++r) c->du[r] = x[perm[r]];
+    ret = 0;
+done:
+    free(perm); free(ipiv); free(AB); free(b); free(x);
+    return ret;
+}
+
 /* 稠密 LU（部分主元）：小规模 2D 系统的最后兜底。
  * 近 Voc 时 Jacobian 极端病态，ILU 迭代法可能完全停滞后仍能靠直接解通过；
  * 仅在 n3 ≤ PVK2D_DENSE_MAX 时启用，避免大网格 O(n³) 爆炸。 */
@@ -1495,6 +1582,7 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
     int N = c->N, it, i, r;
     int stagnant = 0;
     int lin_ok = -1, approx = 0;
+    int banded = c->banded;
     pvk2d_apply_pins(c, V, psi, Yn, Zp);
     for (it = 0; it < maxit; ++it) {
         double base, lam, upd, upd_full, rt = INFINITY;
@@ -1533,6 +1621,12 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
             lin_ok = pvk2d_bicgstab(c, c->rhs, c->du, 800, 1e-12, 1);
             if (getenv("PVK2D_DEBUG"))
                 fprintf(stderr, "[pvk2d] bicgstab restart -> %d (tr=%.2e)\n",
+                        lin_ok, pvk2d_lin_rel(c, c->du));
+        }
+        if (lin_ok < 0 && banded) {
+            lin_ok = pvk2d_banded_solve(c);
+            if (getenv("PVK2D_DEBUG"))
+                fprintf(stderr, "[pvk2d] banded -> %d (tr=%.2e)\n",
                         lin_ok, pvk2d_lin_rel(c, c->du));
         }
         if (lin_ok < 0) {
@@ -1773,7 +1867,8 @@ int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
 
 unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
-                      PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV);
+                      PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV |
+                      PVK2D_CAP_BANDED);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -1792,6 +1887,7 @@ pvk2d_ctx* pvk2d_create(void) {
     if (c) {
         c->err[0] = '\0';
         c->trap_scale = 1.0;
+        c->banded = 0;
     }
     return c;
 }
@@ -1992,6 +2088,12 @@ int pvk2d_set_iface_srv(pvk2d_ctx* c, int n, const int* rows,
     }
     c->have_state = 0;
     c->need_seed = 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_banded(pvk2d_ctx* c, int on) {
+    if (!c) return PVK_EINVAL;
+    c->banded = on ? 1 : 0;
     return PVK_OK;
 }
 
