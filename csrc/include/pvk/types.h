@@ -87,6 +87,14 @@ typedef struct {
     double trap_sig_n_cm2;
     double trap_sig_p_cm2;
     double trap_degen;
+    /* ABI 8：缺陷 DOS 稳态俘获电荷表（opt-in）。
+     * 与 defect_ngrid/defect_log_n/defect_log_p 同网格；ngrid*ngrid doubles，
+     * row-major（行=log_n，列=log_p），分别存正/负俘获电荷分量的 log10
+     * （单位 cm^-3）：Q/q = 10^logQP - 10^logQN（正值=正电荷）计入 Poisson。
+     * 仅当缺陷表有效（ngrid>=2 且 log_n/log_p/log_t 非空）且两指针均非空时
+     * 启用；NULL = 关闭（默认，旧行为逐位不变）。 */
+    const double* defect_log_qp;
+    const double* defect_log_qn;
 } pvk_layer;
 
 /* ------------------------------------------------------------ */

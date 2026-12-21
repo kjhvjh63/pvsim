@@ -70,12 +70,14 @@
 #define PVK_EPS0    8.8541878128e-14   /* F/cm */
 #define PVK_KB_EV   8.617333262e-5     /* eV/K */
 
-/* 缺陷 DOS 表（逐 layer；log10 网格 + log10 T） */
+/* 缺陷 DOS 表（逐 layer；log10 网格 + log10 T + 俘获电荷 log10 分量） */
 typedef struct {
     int ngrid;
     double* log_n;
     double* log_p;
     double* log_t;
+    double* log_qp;   /* ABI 8：正俘获电荷分量 log10(P_t)（NULL=未启用） */
+    double* log_qn;   /* ABI 8：负俘获电荷分量 log10(N_t)（NULL=未启用） */
 } pvk_dos_table;
 
 /* 单个求解点的模型参数（按节点展开） */
@@ -492,6 +494,51 @@ static double dos_total_rate(const pvk_model* m, int i, double n, double p) {
     return pow(10.0, z);
 }
 
+/* 缺陷 DOS 稳态俘获电荷 Q/q = P_t - N_t（cm^-3，正值=正电荷）。
+ * 与 dos_total_rate 同网格/同双线性插值；两电荷指针任一缺失返回 0.0。 */
+static double dos_charge(const pvk_model* m, int i, double n, double p) {
+    int li = m->node_layer ? m->node_layer[i] : -1;
+    if (!m->dos || li < 0 || li >= m->n_layers) return 0.0;
+    const pvk_dos_table* t = &m->dos[li];
+    if (t->ngrid < 2 || !t->log_n || !t->log_p ||
+        !t->log_qp || !t->log_qn) return 0.0;
+    double ln = log10(fmax(n, 1e-300));
+    double lp = log10(fmax(p, 1e-300));
+    if (ln < t->log_n[0]) ln = t->log_n[0];
+    if (ln > t->log_n[t->ngrid - 1]) ln = t->log_n[t->ngrid - 1];
+    if (lp < t->log_p[0]) lp = t->log_p[0];
+    if (lp > t->log_p[t->ngrid - 1]) lp = t->log_p[t->ngrid - 1];
+    int i0 = 0, i1 = t->ngrid - 1;
+    while (i1 - i0 > 1) {
+        int im = (i0 + i1) / 2;
+        if (t->log_n[im] <= ln) i0 = im; else i1 = im;
+    }
+    int j0 = 0, j1 = t->ngrid - 1;
+    while (j1 - j0 > 1) {
+        int jm = (j0 + j1) / 2;
+        if (t->log_p[jm] <= lp) j0 = jm; else j1 = jm;
+    }
+    double tx = (ln - t->log_n[i0]) / (t->log_n[i1] - t->log_n[i0]);
+    double ty = (lp - t->log_p[j0]) / (t->log_p[j1] - t->log_p[j0]);
+    int ng = t->ngrid;
+    double zp = ((1-tx)*(1-ty)*t->log_qp[i0*ng+j0]
+                 + tx*(1-ty)*t->log_qp[i1*ng+j0]
+                 + (1-tx)*ty*t->log_qp[i0*ng+j1]
+                 + tx*ty*t->log_qp[i1*ng+j1]);
+    double zn = ((1-tx)*(1-ty)*t->log_qn[i0*ng+j0]
+                 + tx*(1-ty)*t->log_qn[i1*ng+j0]
+                 + (1-tx)*ty*t->log_qn[i0*ng+j1]
+                 + tx*ty*t->log_qn[i1*ng+j1]);
+    if (!isfinite(zp)) zp = -300.0;
+    if (!isfinite(zn)) zn = -300.0;
+    if (zp < -300.0) zp = -300.0;
+    if (zp > 300.0) zp = 300.0;
+    if (zn < -300.0) zn = -300.0;
+    if (zn > 300.0) zn = 300.0;
+    double q = pow(10.0, zp) - pow(10.0, zn);
+    return isfinite(q) ? q : 0.0;
+}
+
 /* 单能级陷阱：R（cm^-3 s^-1）与 Q（cm^-3，已除 q）。
  * 与 2D pvk2d_trap_eval 同式；Q 对 acceptor 为负、donor 为正。 */
 static void trap_eval(const pvk_model* m, int i, double n, double p,
@@ -757,7 +804,8 @@ static double residual(const pvk_model* m, const double* u, double* r,
             double Rt;
             trap_eval_mode(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
         }
-        double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        double cterm = pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap
+                       + dos_charge(m, i, nbuf[i], pbuf[i]);
         if (m->ion_c) cterm += m->ion_z * m->ion_scale * m->ion_c[i];
         if (i == m->iface_sheet_node) {
             int sn = iface_trap_node(m, i);
@@ -1041,7 +1089,8 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         double Rt;
         trap_eval(m, i, nbuf[i], pbuf[i], &Rt, &Qtrap);
     }
-    out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap);
+    out[0] = fterm + (pbuf[i] - nbuf[i] + m->Nd[i] - m->Na[i] + Qtrap
+                      + dos_charge(m, i, nbuf[i], pbuf[i]));
     if (m->ion_c) out[0] += m->ion_z * m->ion_scale * m->ion_c[i];
     if (i == m->iface_sheet_node) {
         int sn = iface_trap_node(m, i);
@@ -1344,6 +1393,8 @@ static void model_free(pvk_model* m) {
             pvk__free(m->dos[k].log_n);
             pvk__free(m->dos[k].log_p);
             pvk__free(m->dos[k].log_t);
+            pvk__free(m->dos[k].log_qp);
+            pvk__free(m->dos[k].log_qn);
         }
         pvk__free(m->dos);
     }
@@ -1645,6 +1696,17 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
                    sizeof(double) * (size_t)ng);
             memcpy(m->dos[k].log_t, L->defect_log_t,
                    sizeof(double) * (size_t)ng * (size_t)ng);
+            if (L->defect_log_qp && L->defect_log_qn) {
+                size_t nq = sizeof(double) * (size_t)ng * (size_t)ng;
+                m->dos[k].log_qp = (double*)pvk__malloc(nq);
+                m->dos[k].log_qn = (double*)pvk__malloc(nq);
+                if (!m->dos[k].log_qp || !m->dos[k].log_qn) {
+                    model_free(m);
+                    return PVK_EMEM;
+                }
+                memcpy(m->dos[k].log_qp, L->defect_log_qp, nq);
+                memcpy(m->dos[k].log_qn, L->defect_log_qn, nq);
+            }
         }
     }
 
@@ -2416,7 +2478,8 @@ static double eq_residual(const pvk_model* m, const double* u, double* r,
             double Rt;
             trap_eval_mode(m, i, nb[i], pb[i], &Rt, &Qtrap);
         }
-        double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+        double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap
+                    + dos_charge(m, i, nb[i], pb[i]);
         if (m->ion_c) ct += m->ion_z * m->ion_scale * m->ion_c[i];
         if (i == m->iface_sheet_node) {
             int sn = iface_trap_node(m, i);
@@ -2463,7 +2526,8 @@ static double eq_row(const pvk_model* m, const double* u, int i,
         double Rt;
         trap_eval_mode(m, i, nb[i], pb[i], &Rt, &Qtrap);
     }
-    double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap;
+    double ct = pb[i] - nb[i] + m->Nd[i] - m->Na[i] + Qtrap
+                + dos_charge(m, i, nb[i], pb[i]);
     if (m->ion_c) ct += m->ion_z * m->ion_scale * m->ion_c[i];
     if (i == m->iface_sheet_node) {
         int sn = iface_trap_node(m, i);

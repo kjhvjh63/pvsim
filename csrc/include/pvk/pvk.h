@@ -20,8 +20,10 @@ extern "C" {
 
 /* ------------------------------------------------------------ */
 /* ABI contract.  Bump when any public struct or function sig
- * changes.  Internal-only (pvk_internal.h) changes DO NOT bump. */
-#define PVK_ABI_VERSION 7
+ * changes.  Internal-only (pvk_internal.h) changes DO NOT bump.
+ * ABI 8：pvk_layer 末尾追加 defect_log_qp/defect_log_qn（缺陷 DOS 稳态
+ * 俘获电荷表，opt-in，NULL=关闭）。pvk2d 的 PVK2D_ABI_VERSION 不变（仍 7）。 */
+#define PVK_ABI_VERSION 8
 
 /* ------------------------------------------------------------ */
 /* PVK_API — DLL export/import decorator (Windows) or no-op (POSIX).
