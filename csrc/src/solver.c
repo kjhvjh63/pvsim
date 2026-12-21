@@ -189,9 +189,14 @@ typedef struct {
     double  iface_srv_sn[8];
     double  iface_srv_sp[8];
     int     iface_srv_mode[8];   /* 0=几何平均, 1=窄带隙侧(carrier 取该侧) */
-    /* opt-in（B10 P3）：PVK_FD=1 用归一化 Fermi-Dirac F_{1/2} 代替 Boltzmann；
-     * ni 仍 Boltzmann 口径（Atlas 的 ni.fermi/bgn 未实现）。默认 0=逐位不变。 */
+    /* opt-in（B10 P3）：PVK_FD=1 用归一化 Fermi-Dirac F_{1/2} 代替 Boltzmann。
+     * 默认 0=逐位不变。 */
     int     fd_enable;
+    /* opt-in（B23）：PVK_NI_FERMI=1 用 FD 口径算 ni（Atlas NI.FERMI）；
+     * PVK_BGN=1 开 Slotboom 带隙窄化（Atlas Eq 3-45/3-46/3-49，默认参数
+     * BGN.E=9e-3 eV、BGN.N=1e17、BGN.C=0.5、ASYMMETRY=0.5）。默认 0=逐位不变。 */
+    int     ni_fermi_enable;
+    int     bgn_enable;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -267,6 +272,34 @@ static double fd_half(double eta) {
 
 static double fd_log(double a, double b) {
     return log(fmax(a, 1e-300) / fmax(b, 1e-300));
+}
+
+/* B23：Slotboom 带隙窄化（Atlas 手册 Eq 3-46，Table 3-3 默认值）：
+ *   ΔEg(N) = BGN.E * [ ln(N/BGN.N) + sqrt(ln(N/BGN.N)^2 + BGN.C) ]  (eV)
+ * N=|Nd-Na|（净掺杂浓度；solarex04 各层单掺杂，净=总）。N<=0 时 0。 */
+static double bgn_slotboom_dEg(double N) {
+    if (!(N > 0.0) || !isfinite(N)) return 0.0;
+    double l = log(N / 1.0e17);
+    double v = 9.0e-3 * (l + sqrt(l * l + 0.5));
+    return v > 0.0 ? v : 0.0;
+}
+
+/* B23：FD 口径本征载流子浓度 ni（Atlas NI.FERMI，手册 Eq 3-27/3-28）：
+ * 解 Nc*fd_half(η) = Nv*fd_half(-egs-η) 得 η_i（单调，二分），
+ * ni = sqrt(n(η_i)·p(η_i))。Boltzmann 极限退化为 sqrt(NcNv)·exp(-egs/2)。 */
+static double ni_fd_intrinsic(double Nc, double Nv, double egs) {
+    double lo = -fabs(egs) - 5.0;
+    double hi = 5.0;
+    for (int it = 0; it < 100; it++) {
+        double mid = 0.5 * (lo + hi);
+        double n = Nc * fd_half(clampd(mid, -280.0, 280.0));
+        double p = Nv * fd_half(clampd(-egs - mid, -280.0, 280.0));
+        if (n < p) lo = mid; else hi = mid;
+    }
+    double eta = 0.5 * (lo + hi);
+    double n = Nc * fd_half(clampd(eta, -280.0, 280.0));
+    double p = Nv * fd_half(clampd(-egs - eta, -280.0, 280.0));
+    return sqrt(fmax(n, 0.0) * fmax(p, 0.0));
 }
 
 /* 边 (i-1,i) 的属性取自右节点的层：节点落在界面上时归属左侧层，
@@ -1454,6 +1487,23 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             if (end != env && v == 1) m->fd_enable = 1;
         }
     }
+    /* opt-in（B23）：PVK_NI_FERMI=1（FD 口径 ni）、PVK_BGN=1（Slotboom BGN）。 */
+    m->ni_fermi_enable = 0;
+    m->bgn_enable = 0;
+    {
+        const char* env = getenv("PVK_NI_FERMI");
+        if (env && env[0]) {
+            char* end = NULL;
+            long v = strtol(env, &end, 10);
+            if (end != env && v == 1) m->ni_fermi_enable = 1;
+        }
+        env = getenv("PVK_BGN");
+        if (env && env[0]) {
+            char* end = NULL;
+            long v = strtol(env, &end, 10);
+            if (end != env && v == 1) m->bgn_enable = 1;
+        }
+    }
 
     /* 带边 homotopy 的参考点：全器件带隙最小的一层（含电极）。
      * 这是历史沿用的路径：参考点带隙越窄、本征载流子越少（Au 的
@@ -1621,6 +1671,15 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
 
         double chi_i = homo_lerp(L->chi_eV, chi_ref, homo);
         double eg_i  = homo_lerp(L->Eg_eV,  eg_ref,  homo);
+        /* opt-in（B23）：Slotboom BGN。Eg_eff = Eg − ΔEg；χ_eff = χ + ASYMMETRY·ΔEg
+         * （Atlas Eq 3-49，ASYMMETRY 默认 0.5 → Ec 降 ΔEg/2、Ev 升 ΔEg/2）。
+         * 默认关时不进此分支，chi/eg 与旧路径逐位相同。 */
+        if (m->bgn_enable) {
+            double Nnet = homo * fabs(L->Nd_cm3 - L->Na_cm3);
+            double dEg = bgn_slotboom_dEg(Nnet);
+            chi_i += 0.5 * dEg;
+            eg_i  -= dEg;
+        }
 
         m->eps[i]  = PVK_EPS0 * (L->eps_r > 0 ? L->eps_r : 1.0);
         m->chi[i]  = chi_i;
@@ -1652,7 +1711,12 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->trap_dg[i] = (L->trap_degen > 0.0) ? L->trap_degen : 1.0;
         m->Nd[i]   = homo * L->Nd_cm3;
         m->Na[i]   = homo * L->Na_cm3;
-        m->ni[i]   = sqrt(m->Nc[i] * m->Nv[i]) * exp(-eg_i / (2.0 * Vt));
+        /* opt-in（B23）：PVK_NI_FERMI=1 → FD 口径 ni（用 eg_eff，含 BGN）；
+         * 默认 Boltzmann 口径，BGN 开时 eg_i 已含窄化（Eq 3-45 自动生效）。 */
+        if (m->ni_fermi_enable)
+            m->ni[i] = ni_fd_intrinsic(m->Nc[i], m->Nv[i], eg_i / Vt);
+        else
+            m->ni[i] = sqrt(m->Nc[i] * m->Nv[i]) * exp(-eg_i / (2.0 * Vt));
         m->chis[i] = chi_i / Vt + m->U_ref / Vt;
         m->egs[i]  = eg_i / Vt;
         m->G[i]    = gopt ? fmax(gopt[i], 0.0) : 0.0;
