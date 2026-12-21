@@ -195,6 +195,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_SET_STATE  (1u << 1)   /* pvk2d_set_state 可用 */
 #define PVK2D_CAP_ACTIVE     (1u << 2)   /* pvk2d_set_active 可用 */
 #define PVK2D_CAP_IFACE_SRV  (1u << 3)   /* pvk2d_set_iface_srv 可用（B26） */
+#define PVK2D_CAP_BANDED     (1u << 4)   /* pvk2d_set_banded 可用（B28） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -232,6 +233,12 @@ PVK_API int pvk2d_set_state(pvk2d_ctx* ctx,
  * （下次 equilibrium/solve 重建；平衡时 n·p=ni² ⇒ U=0 细致平衡成立）。 */
 PVK_API int pvk2d_set_iface_srv(pvk2d_ctx* ctx, int n, const int* rows,
                                 const double* sn, const double* sp);
+
+/* B28（ABI 加法）：Krylov（ILU0-BiCGSTAB/GMRES）全部停滞后，用节点交错序
+ * （3*i+blk）的带状 LU 直接解（部分主元）作 Newton 方向兜底；张量网格半带宽
+ * bw≈3*nx+2，O(n·bw²)。on=0 关闭（默认，默认路径逐位不变）；on=1 开启。
+ * 求解失败时仍回落原有 ILU 近似方向。可在 solve 前调用。 */
+PVK_API int pvk2d_set_banded(pvk2d_ctx* ctx, int on);
 
 #ifdef __cplusplus
 }
