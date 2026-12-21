@@ -80,6 +80,10 @@
 | b18 | 2b4a80f | docs | 全宽谱 / S_eff / 500/5e5 诊断 | — | 保留 |
 | b19 | f04b858 | docs | 400–450 短波诊断 | — | 保留（tip=全量） |
 
+- 清理记录（B21，分支 `dir1/solarex04-kernel-cleanup`，基于合入后的 main）：上表标 **丢弃** 的
+  b6/b8/b9/b11/b15 诊断型开关已删除（开关代码、helper、`pvk_internal.h` 的 `sig_h_l/sig_h_r` 等一并清净）；
+  b1 `PVK_CPL_MINOR_FLOOR`、b2 `PVK_IFACE_SRV`、b4 `PVK_CONSERVE_TOL`、b10 `PVK_FD` 保留；默认路径逐位不变。
+
 ## 3. 合并 / 取舍计划（本轮只计划，不合并、不 push）
 
 - **建议 A（推荐）：整链一次 merge b19 tip `f04b858` → main**（或 squash merge）。所有新增开关默认关，

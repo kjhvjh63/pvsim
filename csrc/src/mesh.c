@@ -108,7 +108,6 @@ PVK_API int pvk_build_mesh(pvk_ctx* ctx, const pvk_device* dev) {
     }
 
     int target = dev->nodes >= 3 ? dev->nodes : 101;
-    double h_l_sig = 0.0, h_r_sig = 0.0;
 
     /* 总厚度 cm */
     double total_cm = 0.0;
@@ -196,82 +195,6 @@ PVK_API int pvk_build_mesh(pvk_ctx* ctx, const pvk_device* dev) {
         cur += thick;
     }
 
-    /* opt-in（B9）：异质界面两侧首格宽度覆盖（PVK_IFACE_H_L_NM / _H_R_NM，nm）。
-     * 默认未设/<=0 不生效（逐位不变）。H_L：把异质界面左侧最后一个
-     * 「InGaP 末节点」（界面节点前一节点）移到 interface−H；H_R：把右侧
-     * 第一个 Ge 节点移到 interface+H。若与相邻节点冲突，则按原间距把同层
-     * 更远的节点顺带平移，保持严格单调；只作用于异质界面（|Δχ| 或
-     * |ΔEg|>0.01 eV），同质界面不动。 */
-    {
-        double h_l = 0.0, h_r = 0.0;
-        const char* e1 = getenv("PVK_IFACE_H_L_NM");
-        if (e1 && e1[0]) {
-            char* end = NULL;
-            double v = strtod(e1, &end);
-            if (end != e1 && isfinite(v) && v > 0.0) h_l = v * 1e-7;
-        }
-        const char* e2 = getenv("PVK_IFACE_H_R_NM");
-        if (e2 && e2[0]) {
-            char* end = NULL;
-            double v = strtod(e2, &end);
-            if (end != e2 && isfinite(v) && v > 0.0) h_r = v * 1e-7;
-        }
-        h_l_sig = h_l;
-        h_r_sig = h_r;
-        if ((h_l > 0.0 || h_r > 0.0) && dev->n_layers > 1) {
-            double x_iface = 0.0;
-            for (int li = 0; li + 1 < dev->n_layers; li++) {
-                x_iface += dev->layers[li].thick_nm * 1e-7;
-                const pvk_layer* A = &dev->layers[li];
-                const pvk_layer* B = &dev->layers[li + 1];
-                if (fabs(A->chi_eV - B->chi_eV) <= 0.01 &&
-                    fabs(A->Eg_eV - B->Eg_eV) <= 0.01) continue;
-                int i_if = -1;
-                for (int i = 0; i < n_node; i++)
-                    if (nl[i] == li) i_if = i;
-                if (i_if < 0 || i_if + 1 >= n_node) continue;
-                if (h_l > 0.0 && i_if - 1 >= 0 && nl[i_if - 1] == li) {
-                    int il = i_if - 1;
-                    double target = x_iface - h_l;
-                    if (target < x[il]) {
-                        double delta = target - x[il];
-                        x[il] = target;
-                        int k = il - 1;
-                        while (k >= 0 && x[k] >= x[k + 1] - 1e-12) {
-                            if (nl[k] != li) {
-                                x[k + 1] = x[k] + 1e-12;
-                                break;
-                            }
-                            x[k] += delta;
-                            k--;
-                        }
-                    } else {
-                        x[il] = target;
-                    }
-                }
-                if (h_r > 0.0 && i_if + 1 < n_node && nl[i_if + 1] == li + 1) {
-                    int ir = i_if + 1;
-                    double target = x_iface + h_r;
-                    if (target > x[ir]) {
-                        double delta = target - x[ir];
-                        x[ir] = target;
-                        int k = ir + 1;
-                        while (k < n_node && x[k] <= x[k - 1] + 1e-12) {
-                            if (nl[k] != li + 1) {
-                                x[k - 1] = x[k] - 1e-12;
-                                break;
-                            }
-                            x[k] += delta;
-                            k++;
-                        }
-                    } else {
-                        x[ir] = target;
-                    }
-                }
-            }
-        }
-    }
-
     /* dx[] */
     double* dx = (double*)pvk__malloc(sizeof(double) * (n_node - 1));
     for (int i = 0; i < n_node - 1; i++) {
@@ -304,8 +227,6 @@ PVK_API int pvk_build_mesh(pvk_ctx* ctx, const pvk_device* dev) {
     ctx->mesh.sig_nodes    = dev->nodes;
     ctx->mesh.sig_refine   = refine;
     ctx->mesh.sig_total_nm = total_cm * 1e7;
-    ctx->mesh.sig_h_l      = h_l_sig;
-    ctx->mesh.sig_h_r      = h_r_sig;
     ctx->have_solution     = 0;   /* 网格换了，旧解作废 */
     ctx->cpl_prev_n        = 0;   /* 接触层掩码也按新网格重算 */
     ctx->optics_valid      = 0;   /* field 缓存已重建，G_OPT 需重算 */

@@ -89,7 +89,6 @@ typedef struct {
     const double* x;    /* [n] cm */
     const double* h;    /* [n-1] cm */
     const int*    node_layer;
-    int*          node_layer_owned; /* opt-in S1（PVK_IFACE_NODE_SIDE=1）时自有 */
 
     double* eps;        /* F/cm */
     double* chi;        /* eV */
@@ -190,21 +189,9 @@ typedef struct {
     double  iface_srv_sn[8];
     double  iface_srv_sp[8];
     int     iface_srv_mode[8];   /* 0=几何平均, 1=窄带隙侧(carrier 取该侧) */
-    /* opt-in（B6 D1）：异质界面边 SG 有效势里的 (Δchis, Δegs) 缩放系数
-     * （PVK_IFACE_BO_SCALE，默认 1.0=原行为逐位不变）。 */
-    double  iface_bo_scale;
     /* opt-in（B10 P3）：PVK_FD=1 用归一化 Fermi-Dirac F_{1/2} 代替 Boltzmann；
      * ni 仍 Boltzmann 口径（Atlas 的 ni.fermi/bgn 未实现）。默认 0=逐位不变。 */
     int     fd_enable;
-    /* opt-in（B11）：PVK_IFACE_DIPOLE_EV=delta[,layer]；把左层 χ 平移 −delta
-     * （Ec/Ev 整体上移 delta，ΔEv/ΔEc 一致地降 delta）。默认 0=逐位不变。 */
-    double  iface_dipole_eV;
-    int     iface_dipole_layer;
-    /* opt-in（B15）：异质边通量口径。iface_mu_mode: 0=R 节点 μ（默认），
-     * 1=左/右 μ 调和平均，2=算术平均；te_vel_cm_s>0 时异质边改用有限
-     * 热速度 TE 限流（与 SG 同符号、平衡零电流）。默认 0=逐位不变。 */
-    int     iface_mu_mode;
-    double  te_vel_cm_s;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
 } pvk_model;
@@ -300,54 +287,16 @@ static void node_dens(const pvk_model* m, int i, const double* u,
     }
 }
 
-/* B6 D1：异质界面边的带阶缩放系数（非异质边/默认 1.0 恒返回 1.0）。 */
-static double iface_bo_scale_edge(const pvk_model* m, int i) {
-    if (m->iface_bo_scale == 1.0) return 1.0;
-    if (i < 0 || i + 1 >= m->n) return 1.0;
-    if (m->node_layer[i] == m->node_layer[i + 1]) return 1.0;
-    if (fabs(m->chi[i + 1] - m->chi[i]) <= 0.01 &&
-        fabs(m->Eg[i + 1] - m->Eg[i]) <= 0.01) return 1.0;
-    return m->iface_bo_scale;
-}
-
-static int is_hetero_edge(const pvk_model* m, int i) {
-    if (i < 0 || i + 1 >= m->n) return 0;
-    if (m->node_layer[i] == m->node_layer[i + 1]) return 0;
-    return (fabs(m->chi[i + 1] - m->chi[i]) > 0.01 ||
-            fabs(m->Eg[i + 1] - m->Eg[i]) > 0.01);
-}
-
-static double iface_edge_mu(const pvk_model* m, int i,
-                            double muL, double muR) {
-    if (m->iface_mu_mode && is_hetero_edge(m, i)) {
-        if (m->iface_mu_mode == 1) {
-            double s = muL + muR;
-            return s > 0.0 ? 2.0 * muL * muR / s : 0.0;
-        }
-        return 0.5 * (muL + muR);
-    }
-    return muR;
-}
-
 /* 粒子通量（cm^-2 s^-1）：电子边 flux = μVt/h [nR B(dn) - nL B(-dn)]；
- * 空穴边 flux = μVt/h [pL B(dp) - pR B(-dp)]。T3：异质边改用 TE 限流
- * （v_T 乘平衡修正密度差，平衡时 dn=ln(nR/nL)/dp=ln(pL/pR) 自动为零）。 */
+ * 空穴边 flux = μVt/h [pL B(dp) - pR B(-dp)]。 */
 static double edge_flux_n(const pvk_model* m, int i, double nL, double nR,
-                          double dn, double muL, double muR) {
-    if (m->te_vel_cm_s > 0.0 && is_hetero_edge(m, i))
-        return m->te_vel_cm_s *
-               (nR - nL * exp(clampd(dn, -280.0, 280.0)));
-    return iface_edge_mu(m, i, muL, muR) * m->Vt / m->h[i] *
-           (nR * bern(dn) - nL * bern(-dn));
+                          double dn, double mu) {
+    return mu * m->Vt / m->h[i] * (nR * bern(dn) - nL * bern(-dn));
 }
 
 static double edge_flux_p(const pvk_model* m, int i, double pL, double pR,
-                          double dp, double muL, double muR) {
-    if (m->te_vel_cm_s > 0.0 && is_hetero_edge(m, i))
-        return m->te_vel_cm_s *
-               (pL - pR * exp(clampd(dp, -280.0, 280.0)));
-    return iface_edge_mu(m, i, muL, muR) * m->Vt / m->h[i] *
-           (pL * bern(dp) - pR * bern(-dp));
+                          double dp, double mu) {
+    return mu * m->Vt / m->h[i] * (pL * bern(dp) - pR * bern(-dp));
 }
 
 /* 端面表面复合的**外流**粒子通量（cm⁻²s⁻¹，正数 = 载流子离开器件）：
@@ -815,8 +764,6 @@ static double residual(const pvk_model* m, const double* u, double* r,
          * 等效地：δn 就是“带边 + kT·lnNc”这个广义能级之差除以 Vt。 */
         double duR = u[i+1] - u[i];
         double duL = u[i]   - u[i-1];
-        double boR = iface_bo_scale_edge(m, i);
-        double boL = iface_bo_scale_edge(m, i - 1);
         double dnR, dnL, dpR, dpL;
         if (m->fd_enable) {
             /* FD 细致平衡：Bernoulli 自变量用 ln(浓度比)−Δ(un/Vt)/Δ(up/Vt)，
@@ -826,20 +773,18 @@ static double residual(const pvk_model* m, const double* u, double* r,
             dpR = fd_log(pbuf[i], pbuf[i+1]) - (u[2*n+i+1] - u[2*n+i]);
             dpL = fd_log(pbuf[i-1], pbuf[i]) - (u[2*n+i] - u[2*n+i-1]);
         } else {
-            dnR = duR + boR*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-            dnL = duL + boL*(m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
+            dnR = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+            dnL = duL + (m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
             /* 空穴与之对称（Ev = Ec - Eg，注意 p 的指数里是 (Ev-Efp)/Vt，
              * 所以零电流条件 p_L/p_R = e^δp 给出的带边项符号与电子相反）：
              *   δp = Δψ/Vt + Δχ/Vt + ΔEg/Vt + ln(Nv_L/Nv_R) */
-            dpR = duR + boR*(m->chis[i+1] - m->chis[i])
-                  + boR*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
-            dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
-                  + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
+            dpR = duR + (m->chis[i+1] - m->chis[i])
+                  + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+            dpL = duL + (m->chis[i]   - m->chis[i-1])
+                  + (m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
         }
-        double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR,
-                                 m->mun[i], m->mun[i+1]);
-        double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL,
-                                 m->mun[i-1], m->mun[i]);
+        double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR, m->mun[i+1]);
+        double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL, m->mun[i]);
         double src = rnet[i] - m->G[i];
         if (i == m->iface_sheet_node && m->iface_trap_enable &&
             m->iface_trap_mode != 2) {
@@ -851,10 +796,8 @@ static double residual(const pvk_model* m, const double* u, double* r,
                          i == last_free || i == last_free2);
 
         /* ---- 空穴连续 ---- */
-        double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR,
-                                 m->mup[i], m->mup[i+1]);
-        double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL,
-                                 m->mup[i-1], m->mup[i]);
+        double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR, m->mup[i+1]);
+        double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL, m->mup[i]);
 
         /* ---- 有限表面复合（端点即半导体的裸结 deck）----
          * 端部第一个自由节点的**少子**边界通量改用 J_surf = S·(c-c0)，
@@ -1103,8 +1046,6 @@ static void residual_local(const pvk_model* m, const double* u, int i,
 
     double duR = u[i+1] - u[i];
     double duL = u[i]   - u[i-1];
-    double boR = iface_bo_scale_edge(m, i);
-    double boL = iface_bo_scale_edge(m, i - 1);
     double dnR, dnL, dpR, dpL;
     if (m->fd_enable) {
         dnR = fd_log(nbuf[i+1], nbuf[i]) - (u[n+i+1] - u[n+i]);
@@ -1112,21 +1053,17 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         dpR = fd_log(pbuf[i], pbuf[i+1]) - (u[2*n+i+1] - u[2*n+i]);
         dpL = fd_log(pbuf[i-1], pbuf[i]) - (u[2*n+i] - u[2*n+i-1]);
     } else {
-        dnR = duR + boR*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-        dnL = duL + boL*(m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
-        dpR = duR + boR*(m->chis[i+1] - m->chis[i])
-              + boR*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
-        dpL = duL + boL*(m->chis[i]   - m->chis[i-1])
-              + boL*(m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
+        dnR = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+        dnL = duL + (m->chis[i]   - m->chis[i-1]) + log(m->Nc[i] / m->Nc[i-1]);
+        dpR = duR + (m->chis[i+1] - m->chis[i])
+              + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+        dpL = duL + (m->chis[i]   - m->chis[i-1])
+              + (m->egs[i]   - m->egs[i-1]) + log(m->Nv[i-1] / m->Nv[i]);
     }
-    double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR,
-                             m->mun[i], m->mun[i+1]);
-    double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL,
-                             m->mun[i-1], m->mun[i]);
-    double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR,
-                             m->mup[i], m->mup[i+1]);
-    double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL,
-                             m->mup[i-1], m->mup[i]);
+    double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR, m->mun[i+1]);
+    double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL, m->mun[i]);
+    double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR, m->mup[i+1]);
+    double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL, m->mup[i]);
     double src = rnet[i] - m->G[i];
     if (i == m->iface_sheet_node && m->iface_trap_enable &&
         m->iface_trap_mode != 2) {
@@ -1366,7 +1303,6 @@ static void model_free(pvk_model* m) {
     pvk__free(m->G);    pvk__free(m->ni);
     pvk__free(m->chis); pvk__free(m->egs);
     pvk__free(m->hc);
-    pvk__free(m->node_layer_owned);
     pvk__free(m->bc);
     pvk__free(m->cpl);
     pvk__free(m->cpl_maj);
@@ -1431,37 +1367,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     m->x = ctx->mesh.x;
     m->h = ctx->mesh.dx;
     m->node_layer = ctx->mesh.node_layer;
-
-    /* opt-in（B8 S1）：PVK_IFACE_NODE_SIDE=1 把恰好落在异质界面上的节点
-     * （原 mesh 归左层）改归右层：节点 χ/Eg/Nc/Nv/mu/掺杂/ni 全取右层，
-     * 使异质边移到左层末节点→界面节点之间（模拟 Atlas 的节点归属）。
-     * 仅异质界面（|Δχ| 或 |ΔEg| > 0.01 eV）生效；同质界面不动；默认 0=关。 */
-    {
-        const char* env = getenv("PVK_IFACE_NODE_SIDE");
-        int side = 0;
-        if (env && env[0]) side = atoi(env);
-        if (side == 1 && dev && dev->n_layers > 1) {
-            int* owned = (int*)pvk__malloc(sizeof(int) * (size_t)n);
-            if (owned) {
-                for (int i = 0; i < n; i++)
-                    owned[i] = ctx->mesh.node_layer[i];
-                for (int i = 0; i + 1 < n; i++) {
-                    int la = ctx->mesh.node_layer[i];
-                    int lb = ctx->mesh.node_layer[i + 1];
-                    if (la == lb || la < 0 || lb < 0 ||
-                        la >= dev->n_layers || lb >= dev->n_layers) continue;
-                    const pvk_layer* A = &dev->layers[la];
-                    const pvk_layer* B = &dev->layers[lb];
-                    if (fabs(A->chi_eV - B->chi_eV) <= 0.01 &&
-                        fabs(A->Eg_eV - B->Eg_eV) <= 0.01) continue;
-                    owned[i] = lb;
-                }
-                m->node_layer_owned = owned;
-                m->node_layer = owned;
-                pvk__log(ctx, PVK_LOG_INFO, "iface node side=1 (hetero node -> right layer)");
-            }
-        }
-    }
 
     /* opt-in（B2）：解析 PVK_IFACE_SRV="sn,sp[,layer];..."（未设=关）。
      * 每项 layer 缺省 0（首层与第二层之间）；sn/sp 任一 <=0 视为该项关闭。 */
@@ -1539,17 +1444,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     const pvk_layer* C = &dev->layers[0];
     const pvk_layer* A = &dev->layers[dev->n_layers - 1];
 
-    /* opt-in（B6 D1）：PVK_IFACE_BO_SCALE，异质界面边 (Δχ,ΔEg) 缩放，默认 1.0 */
-    m->iface_bo_scale = 1.0;
-    {
-        const char* env = getenv("PVK_IFACE_BO_SCALE");
-        if (env && env[0]) {
-            char* end = NULL;
-            double v = strtod(env, &end);
-            if (end != env && isfinite(v) && v >= 0.0)
-                m->iface_bo_scale = v;
-        }
-    }
     /* opt-in（B10 P3）：PVK_FD=1 开 Fermi-Dirac 载流子统计，默认 0。 */
     m->fd_enable = 0;
     {
@@ -1558,52 +1452,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             char* end = NULL;
             long v = strtol(env, &end, 10);
             if (end != env && v == 1) m->fd_enable = 1;
-        }
-    }
-    /* opt-in（B11）：PVK_IFACE_DIPOLE_EV="delta[,layer]"（eV）；缺省 layer =
-     * 第一个异质界面（|Δχ| 或 |ΔEg|>0.01 eV）的左侧层。默认 0=关。 */
-    m->iface_dipole_eV = 0.0;
-    m->iface_dipole_layer = -1;
-    {
-        const char* env = getenv("PVK_IFACE_DIPOLE_EV");
-        if (env && env[0]) {
-            double d = 0.0;
-            int lay = -1;
-            int got = sscanf(env, "%lf,%d", &d, &lay);
-            if (got >= 1 && isfinite(d) && d != 0.0) {
-                if (got < 2 || lay < 0) {
-                    lay = 0;
-                    for (int li = 0; li + 1 < dev->n_layers; li++) {
-                        if (fabs(dev->layers[li].chi_eV - dev->layers[li+1].chi_eV) > 0.01 ||
-                            fabs(dev->layers[li].Eg_eV - dev->layers[li+1].Eg_eV) > 0.01) {
-                            lay = li;
-                            break;
-                        }
-                    }
-                }
-                if (lay >= 0 && lay < dev->n_layers) {
-                    m->iface_dipole_eV = d;
-                    m->iface_dipole_layer = lay;
-                }
-            }
-        }
-    }
-    /* opt-in（B15）：PVK_IFACE_MU_MODE=1(调和)/2(算术)；PVK_TE_VEL_CM_S=v_T。 */
-    m->iface_mu_mode = 0;
-    {
-        const char* env = getenv("PVK_IFACE_MU_MODE");
-        if (env && env[0]) {
-            int v = atoi(env);
-            if (v == 1 || v == 2) m->iface_mu_mode = v;
-        }
-    }
-    m->te_vel_cm_s = 0.0;
-    {
-        const char* env = getenv("PVK_TE_VEL_CM_S");
-        if (env && env[0]) {
-            char* end = NULL;
-            double v = strtod(env, &end);
-            if (end != env && isfinite(v) && v > 0.0) m->te_vel_cm_s = v;
         }
     }
 
@@ -1636,8 +1484,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
      * homo 同时缩放掺杂：homo=0 时整个器件是本征、同一带结构，
      * 各层电中性电位全是 ψ=0（含两个电极的边界值），初值即精确解。 */
     double chi_C = homo_lerp(Cb->chi_eV, chi_ref, homo);
-    if (m->iface_dipole_eV != 0.0 && lic == m->iface_dipole_layer)
-        chi_C -= homo * m->iface_dipole_eV;
     double eg_C  = homo_lerp(Cb->Eg_eV,  eg_ref,  homo);
     double nc_C  = Cb->Nc_cm3 > 0 ? Cb->Nc_cm3 : 1.0;
     double nv_C  = Cb->Nv_cm3 > 0 ? Cb->Nv_cm3 : 1.0;
@@ -1650,8 +1496,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
      * 注意电化学势符号：阳极静电势比阴极高 V_app 时，电子的准费米势
      * 下降 q·V_app —— 所以 φ = -V_app，ψ 上则是 +V_app。 */
     double chi_A = homo_lerp(Ab->chi_eV, chi_ref, homo);
-    if (m->iface_dipole_eV != 0.0 && lia == m->iface_dipole_layer)
-        chi_A -= homo * m->iface_dipole_eV;
     double eg_A  = homo_lerp(Ab->Eg_eV,  eg_ref,  homo);
     double nc_A  = Ab->Nc_cm3 > 0 ? Ab->Nc_cm3 : 1.0;
     double nv_A  = Ab->Nv_cm3 > 0 ? Ab->Nv_cm3 : 1.0;
@@ -1776,8 +1620,6 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         const pvk_layer* L = &dev->layers[li];
 
         double chi_i = homo_lerp(L->chi_eV, chi_ref, homo);
-        if (m->iface_dipole_eV != 0.0 && li == m->iface_dipole_layer)
-            chi_i -= homo * m->iface_dipole_eV;
         double eg_i  = homo_lerp(L->Eg_eV,  eg_ref,  homo);
 
         m->eps[i]  = PVK_EPS0 * (L->eps_r > 0 ? L->eps_r : 1.0);
@@ -2067,24 +1909,20 @@ static int terminal_currents(const pvk_model* m, const double* u,
         double n0, p0, n1, p1;
         node_dens(m, i, u, &n0, &p0);
         node_dens(m, i + 1, u, &n1, &p1);
-        double hR = m->h[i];
         double duR = u[i + 1] - u[i];
-        double bo = iface_bo_scale_edge(m, i);
         double dn, dp;
         if (m->fd_enable) {
             dn = fd_log(n1, n0) - (u[n + i + 1] - u[n + i]);
             dp = fd_log(p0, p1) - (u[2*n + i + 1] - u[2*n + i]);
         } else {
-            dn = duR + bo*(m->chis[i + 1] - m->chis[i])
+            dn = duR + (m->chis[i + 1] - m->chis[i])
                  + log(m->Nc[i + 1] / m->Nc[i]);
-            dp = duR + bo*(m->chis[i + 1] - m->chis[i])
-                 + bo*(m->egs[i + 1] - m->egs[i])
+            dp = duR + (m->chis[i + 1] - m->chis[i])
+                 + (m->egs[i + 1] - m->egs[i])
                  + log(m->Nv[i] / m->Nv[i + 1]);
         }
-        double jn_e = edge_flux_n(m, i, n0, n1, dn,
-                                  m->mun[i], m->mun[i + 1]);
-        double jp_e = edge_flux_p(m, i, p0, p1, dp,
-                                  m->mup[i], m->mup[i + 1]);
+        double jn_e = edge_flux_n(m, i, n0, n1, dn, m->mun[i + 1]);
+        double jp_e = edge_flux_p(m, i, p0, p1, dp, m->mup[i + 1]);
         double jne = -jn_e * PVK_Q_C * 1000.0;
         double jpe = -jp_e * PVK_Q_C * 1000.0;
         if (e == 0 && m->srv[0] > 0.0) {
@@ -3137,21 +2975,18 @@ static void fill_fields(pvk_ctx* ctx, pvk_model* m, const double* u,
     for (int i = 0; i < n - 1; i++) {
         double hR = m->h[i];
         double duR = u[i+1] - u[i];
-        double bo = iface_bo_scale_edge(m, i);
         double dn, dp;
         if (m->fd_enable) {
             dn = fd_log(nbuf[i+1], nbuf[i]) - (u[n+i+1] - u[n+i]);
             dp = fd_log(pbuf[i], pbuf[i+1]) - (u[2*n+i+1] - u[2*n+i]);
         } else {
-            dn = duR + bo*(m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
-            dp = duR + bo*(m->chis[i+1] - m->chis[i])
-                 + bo*(m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
+            dn = duR + (m->chis[i+1] - m->chis[i]) + log(m->Nc[i+1] / m->Nc[i]);
+            dp = duR + (m->chis[i+1] - m->chis[i])
+                 + (m->egs[i+1] - m->egs[i]) + log(m->Nv[i] / m->Nv[i+1]);
         }
         eedge[i] = -duR * Vt / hR;
-        double jn_e = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dn,
-                                  m->mun[i], m->mun[i+1]);
-        double jp_e = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dp,
-                                  m->mup[i], m->mup[i+1]);
+        double jn_e = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dn, m->mun[i+1]);
+        double jp_e = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dp, m->mup[i+1]);
         jne[i] = -jn_e * PVK_Q_C * 1000.0;   /* mA/cm² */
         jpe[i] = -jp_e * PVK_Q_C * 1000.0;
     }
@@ -3222,23 +3057,6 @@ static int mesh_matches(const pvk_ctx* ctx, const pvk_device* dev) {
     if (ctx->mesh.sig_n_layers != dev->n_layers) return 0;
     if (ctx->mesh.sig_nodes != dev->nodes) return 0;
     if (fabs(ctx->mesh.sig_refine - dev->interface_refine) > 1e-12) return 0;
-    double hl = 0.0, hr = 0.0;
-    {
-        const char* e = getenv("PVK_IFACE_H_L_NM");
-        if (e && e[0]) {
-            char* end = NULL;
-            double v = strtod(e, &end);
-            if (end != e && isfinite(v) && v > 0.0) hl = v * 1e-7;
-        }
-        e = getenv("PVK_IFACE_H_R_NM");
-        if (e && e[0]) {
-            char* end = NULL;
-            double v = strtod(e, &end);
-            if (end != e && isfinite(v) && v > 0.0) hr = v * 1e-7;
-        }
-    }
-    if (fabs(ctx->mesh.sig_h_l - hl) > 1e-15 ||
-        fabs(ctx->mesh.sig_h_r - hr) > 1e-15) return 0;
     double total = 0.0;
     for (int i = 0; i < dev->n_layers; i++) total += dev->layers[i].thick_nm;
     return fabs(total - ctx->mesh.sig_total_nm) < 1e-9;
