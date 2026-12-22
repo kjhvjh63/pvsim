@@ -34,7 +34,7 @@ from . import ast_nodes as ast
 
 # 电极材料（用于判断首/末层是否挂边界条件）
 CONTACT_MATERIALS = frozenset({"FTO", "ITO", "AZO", "AU", "AG", "AL", "CU", "NI",
-                               "W", "PT", "TI", "PEDOT"})
+                               "W", "PT", "TI", "PEDOT", "OXIDE"})
 
 # Atlas 的 x 坐标单位是 µm，本平台层厚单位是 nm
 _UM_TO_NM = 1000.0

@@ -1586,6 +1586,36 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     const pvk_layer* Cb = &dev->layers[lic];
     const pvk_layer* Ab = &dev->layers[lia];
 
+    /* opt-in（B30）：U_ref/psi_a 的参考层掺杂改取相邻半导体层（Cb/Ab），
+     * 与现有「带参数取 Cb/Ab、掺杂取首/末层 C/A」的路径并存。默认关 0
+     * 逐位不变；PVK_UREF_CB=1 时参考层掺杂也取 Cb/Ab（prof_on 用 Cb 首
+     * 节点 / Ab 末节点），使钉扎边界节点的多数载流子密度与其自身掺杂
+     * 自洽（solarex08：玻璃/ZnO 电极后 p-i-n 的中间导体层 ZnO）。 */
+    int uref_cb = 0;
+    {
+        const char* env = getenv("PVK_UREF_CB");
+        if (env && env[0]) {
+            char* end = NULL;
+            long v = strtol(env, &end, 10);
+            if (end != env && v == 1) uref_cb = 1;
+        }
+    }
+    const pvk_layer* Cdop = uref_cb ? Cb : C;
+    const pvk_layer* Adop = uref_cb ? Ab : A;
+    int cidx = 0, aidx = n - 1;
+    if (uref_cb) {
+        cidx = -1;
+        for (int i = 0; i < n; i++) {
+            if (m->node_layer[i] == lic) { cidx = i; break; }
+        }
+        if (cidx < 0) cidx = 0;
+        aidx = -1;
+        for (int i = n - 1; i >= 0; i--) {
+            if (m->node_layer[i] == lia) { aidx = i; break; }
+        }
+        if (aidx < 0) aidx = n - 1;
+    }
+
     /* U_ref：让 x=0 处 ψ=0、φ=0 时满足阴极层的电中性。
      * homo 同时缩放掺杂：homo=0 时整个器件是本征、同一带结构，
      * 各层电中性电位全是 ψ=0（含两个电极的边界值），初值即精确解。 */
@@ -1593,8 +1623,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     double eg_C  = homo_lerp(Cb->Eg_eV,  eg_ref,  homo);
     double nc_C  = Cb->Nc_cm3 > 0 ? Cb->Nc_cm3 : 1.0;
     double nv_C  = Cb->Nv_cm3 > 0 ? Cb->Nv_cm3 : 1.0;
-    double Nd_C  = homo * (prof_on ? ctx->doping_prof_nd[0] : C->Nd_cm3);
-    double Na_C  = homo * (prof_on ? ctx->doping_prof_na[0] : C->Na_cm3);
+    double Nd_C  = homo * (prof_on ? ctx->doping_prof_nd[cidx] : Cdop->Nd_cm3);
+    double Na_C  = homo * (prof_on ? ctx->doping_prof_na[cidx] : Cdop->Na_cm3);
     double u_neu_C = neutral_u(nc_C, nv_C, chi_C, eg_C, Nd_C, Na_C, Vt);
     m->U_ref = Vt * u_neu_C;
 
@@ -1605,8 +1635,8 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     double eg_A  = homo_lerp(Ab->Eg_eV,  eg_ref,  homo);
     double nc_A  = Ab->Nc_cm3 > 0 ? Ab->Nc_cm3 : 1.0;
     double nv_A  = Ab->Nv_cm3 > 0 ? Ab->Nv_cm3 : 1.0;
-    double Nd_A  = homo * (prof_on ? ctx->doping_prof_nd[n - 1] : A->Nd_cm3);
-    double Na_A  = homo * (prof_on ? ctx->doping_prof_na[n - 1] : A->Na_cm3);
+    double Nd_A  = homo * (prof_on ? ctx->doping_prof_nd[aidx] : Adop->Nd_cm3);
+    double Na_A  = homo * (prof_on ? ctx->doping_prof_na[aidx] : Adop->Na_cm3);
     double u_neu_A = neutral_u(nc_A, nv_A, chi_A, eg_A, Nd_A, Na_A, Vt);
     m->psi_a = Vt * (u_neu_A - u_neu_C) + V_app;
 
