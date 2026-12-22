@@ -85,7 +85,8 @@ struct pvk2d_ctx {
     double iface_srv_sn[8];
     double iface_srv_sp[8];
 
-    /* B28：带状 LU 直接解兜底（opt-in，默认 0 关） */
+    /* B28/B29：带状 LU 直接解（opt-in，默认 0 关）
+     * 0=关，1=Krylov 失败后兜底（B28），2=带状优先（B29，banded-first） */
     int banded;
 
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
@@ -1614,8 +1615,22 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
             if (v > base) { base = v; rw0 = r; }
         }
         pvk2d_ilu0(c);
-        lin_ok = pvk2d_bicgstab(c, c->rhs, c->du, 800, 1e-12, 0);
         approx = 0;
+        int direct_ok = 0;
+        if (banded == 2) {
+            /* B29：带状 LU 优先（结构网格 O(n·bw²) 直接解，精确 Newton 方向） */
+            lin_ok = pvk2d_banded_solve(c);
+            if (lin_ok == 0) {
+                direct_ok = 1;
+                if (getenv("PVK2D_DEBUG"))
+                    fprintf(stderr, "[pvk2d] banded-first -> 0 (tr=%.2e)\n",
+                            pvk2d_lin_rel(c, c->du));
+            } else {
+                lin_ok = -1;
+            }
+        }
+        if (!direct_ok)
+            lin_ok = pvk2d_bicgstab(c, c->rhs, c->du, 800, 1e-12, 0);
         if (lin_ok < 0) {
             /* 停滞时先用当前残差作新影子残差重启一次 */
             lin_ok = pvk2d_bicgstab(c, c->rhs, c->du, 800, 1e-12, 1);
@@ -1623,7 +1638,7 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
                 fprintf(stderr, "[pvk2d] bicgstab restart -> %d (tr=%.2e)\n",
                         lin_ok, pvk2d_lin_rel(c, c->du));
         }
-        if (lin_ok < 0 && banded) {
+        if (lin_ok < 0 && banded && banded != 2) {
             lin_ok = pvk2d_banded_solve(c);
             if (getenv("PVK2D_DEBUG"))
                 fprintf(stderr, "[pvk2d] banded -> %d (tr=%.2e)\n",
@@ -1868,7 +1883,7 @@ int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
 unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
                       PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV |
-                      PVK2D_CAP_BANDED);
+                      PVK2D_CAP_BANDED | PVK2D_CAP_BANDED_FIRST);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -2094,6 +2109,13 @@ int pvk2d_set_iface_srv(pvk2d_ctx* c, int n, const int* rows,
 int pvk2d_set_banded(pvk2d_ctx* c, int on) {
     if (!c) return PVK_EINVAL;
     c->banded = on ? 1 : 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_banded_mode(pvk2d_ctx* c, int mode) {
+    if (!c) return PVK_EINVAL;
+    if (mode < 0 || mode > 2) return PVK_EINVAL;
+    c->banded = mode;
     return PVK_OK;
 }
 

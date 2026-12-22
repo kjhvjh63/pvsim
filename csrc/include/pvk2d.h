@@ -196,6 +196,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_ACTIVE     (1u << 2)   /* pvk2d_set_active 可用 */
 #define PVK2D_CAP_IFACE_SRV  (1u << 3)   /* pvk2d_set_iface_srv 可用（B26） */
 #define PVK2D_CAP_BANDED     (1u << 4)   /* pvk2d_set_banded 可用（B28） */
+#define PVK2D_CAP_BANDED_FIRST (1u << 5) /* pvk2d_set_banded_mode 可用（B29） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -239,6 +240,11 @@ PVK_API int pvk2d_set_iface_srv(pvk2d_ctx* ctx, int n, const int* rows,
  * bw≈3*nx+2，O(n·bw²)。on=0 关闭（默认，默认路径逐位不变）；on=1 开启。
  * 求解失败时仍回落原有 ILU 近似方向。可在 solve 前调用。 */
 PVK_API int pvk2d_set_banded(pvk2d_ctx* ctx, int on);
+
+/* B29（ABI 加法）：带状 LU 模式。mode: 0=关（默认），1=Krylov 失败后兜底（同
+ * pvk2d_set_banded(1)），2=带状优先（优先用带状 LU 直接解作 Newton 方向，成功
+ * 则跳过 Krylov 与迭代精化；失败回落原有 Krylov 链）。可在 solve 前调用。 */
+PVK_API int pvk2d_set_banded_mode(pvk2d_ctx* ctx, int mode);
 
 #ifdef __cplusplus
 }
