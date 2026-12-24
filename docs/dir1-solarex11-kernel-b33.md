@@ -70,3 +70,24 @@ Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本
 - 默认路径：`ust_mask=NULL` 或 `ust_scale=0` → 新循环不进入；新 DLL 与 B32
   ABI 9 DLL 在 solarex11 6e19 默认路径（equilibrium → V=0 → G×1e-3 →
   G×0.1）state psi/Yn/Zp 逐字节相等（平台 docs §43）。
+
+## B33b（阶段 2b，ABI 仍 10）：UST 场差分邻点 inactive 退化单边
+
+- 问题（2b 诊断）：UST 掩码含界面行 101（y=200），其 y 向中心差分用 row 100 与
+  row 102；row 102 为 electrode/insulator inactive 节点（ψ 固定 ψ_neu）→ 界面行
+  E_y 反号 → 误入电子分支（1e20 V=0.5/0.563/0.6 伪电子流 0.04/0.25/0.88 mA/cm²；
+  1e19 更大 ~1.7 mA/cm²）。
+- 修改（`csrc/src/pvk2d.c`，ABI 不变 = 10）：
+  - `pvk2d_ust_eval_loc(..., int has_xm, int has_xp, int has_ym, int has_yp, ...)`：
+    场差分按可用邻点选择——两侧 active 用中心差分；仅一侧 active 用该侧单边差分；
+    都不可用为 0。
+  - `pvk2d_ust_eval` 用 `c->active` 判定 has_*（NULL 时全可用，旧行为）。
+  - assemble UST ψ-FD：列只含 i 与 active 邻居（inactive 邻居不 jadd）。
+  - 平台 `perovskite/solvers/schottky_contact.py::ust_terminal_current` 同步同款
+    单边/active 规则（无 active 数组时回退全连通）。
+- 构建：`csrc/build-b33/libpvk.dll` **294612 B md5
+  `596f0ca41d3419e827a6093e321b0e42`**（同步 `vendor/libpvk.dll`）；
+  `test_smoke.exe ALL TESTS PASSED`。
+- 效果：界面行 101 伪电子流消除；1e20 / 1e19 UST J-V 复跑与锁定值一致
+  （38.485/0.6382/0.8102/19.90%；38.481/0.3907/0.5219/7.85%）；阶段 2b 诊断与
+  what-if 结论见平台 `docs/dir1-solarex11-ust-phase0-design.md` §9。
