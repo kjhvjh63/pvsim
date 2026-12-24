@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 9  /* ABI 9：追加 pvk2d_set_schottky（B32，opt-in） */
+#define PVK2D_ABI_VERSION 10 /* ABI 10：追加 pvk2d_set_ust / pvk2d_set_ust_scale（B33，opt-in） */
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -204,6 +204,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_BANDED     (1u << 4)   /* pvk2d_set_banded 可用（B28） */
 #define PVK2D_CAP_BANDED_FIRST (1u << 5) /* pvk2d_set_banded_mode 可用（B29） */
 #define PVK2D_CAP_SCHOTTKY   (1u << 6)   /* pvk2d_set_schottky 可用（B32/ABI 9） */
+#define PVK2D_CAP_UST        (1u << 7)   /* pvk2d_set_ust / reset_ust_scale 可用（B33/ABI 10） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -267,6 +268,27 @@ PVK_API int pvk2d_set_schottky(pvk2d_ctx* ctx, const unsigned char* mask,
                                const double* psi_s0, const double* neq,
                                const double* peq, const double* vsurn,
                                const double* vsurp);
+
+/* B33（ABI 10）：Universal Schottky Tunneling 局域隧穿率 G_T（opt-in，默认关）。
+ * mask[N] 1=该节点参与 UST（须在 set_mesh 之后调用；NULL 清除；调用后
+ * have_state=0）。逐节点数组（长度 N）：
+ *   barrier_n = φBn = workf−χ [eV]，barrier_p = φBp = χ+Eg−workf [eV]；
+ *   arich_n/arich_p = ARICHN/ARICHP [A/cm²/K²]；mtun_n/mtun_p = m_tun/m0。
+ * 物理（Atlas UST，Eq 3-185/187）：
+ *   G_T = (A* T E / k) · χ_t · ln[(1 + n/(γNc)) / (1 + exp(−(Ec−EFM)/(kT))]
+ *   χ_t = exp[−6.83e7·√(m_tun/m0)·ΔE_eV^1.5 / E_Vcm]
+ * 电子：Ec=−(ψ+χ)，EFM=−V·(pin_anod)，ΔE=Ec−(EFM+φBn)，log 用 n/Nc；
+ * 空穴：Ev=Ec−Eg，ΔE=Ev−(EFM−φBp)，log 用 p/Nv 与 exp(−(EFM−Ev)/kT)；
+ * 局部电场 E=−∇ψ（中心差分/边界单边）；按 E 法向分量选分支（E_n<0 空穴，
+ * E_n>0 电子；本 deck 阳极背面接触取 +y 法向）。ΔE≤0 钳位 χ=1，
+ * χ<1e-300 截断。G_T 为净复合率（log>0=漏汇）：电子行 R[N+i] −= q·G_Te·vol、
+ * 空穴行 R[2N+i] += q·G_Tp·vol（与 pvk2d 的 q(g−Rr)/q(Rr−g) 行同号）。
+ * 尺度由 pvk2d_set_ust_scale(ctx, scale) 在 [0,1] 内缩放（默认 1）。 */
+PVK_API int pvk2d_set_ust(pvk2d_ctx* ctx, const unsigned char* mask,
+                          const double* barrier_n, const double* barrier_p,
+                          const double* arich_n, const double* arich_p,
+                          const double* mtun_n, const double* mtun_p);
+PVK_API int pvk2d_set_ust_scale(pvk2d_ctx* ctx, double scale);
 
 #ifdef __cplusplus
 }
