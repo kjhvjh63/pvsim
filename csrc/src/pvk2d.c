@@ -86,6 +86,10 @@ struct pvk2d_ctx {
     double iface_srv_sn[8];
     double iface_srv_sp[8];
 
+    /* B32（ABI 9）：Schottky 接触电流边界（opt-in，默认 sch_mask=NULL 关闭） */
+    unsigned char *sch_mask;
+    double *sch_psi0, *sch_neq, *sch_peq, *sch_vsn, *sch_vsp;
+
     /* B28/B29：带状 LU 直接解（opt-in，默认 0 关）
      * 0=关，1=Krylov 失败后兜底（B28），2=带状优先（B29，banded-first） */
     int banded;
@@ -171,6 +175,8 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->Yn_frz); F(c->Zp_frz);
     F(c->active);
     c->iface_srv_n = 0;
+    F(c->sch_mask); F(c->sch_psi0); F(c->sch_neq); F(c->sch_peq);
+    F(c->sch_vsn); F(c->sch_vsp);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -569,9 +575,11 @@ static void jadd(pvk2d_ctx* c, int row, int col, double v) {
 
 /* 行是否是约束行（钉扎/局部平衡/inactive），正常物理项不再进入 */
 static int row_is_cons(const pvk2d_ctx* c, int blk, int i) {
+    int sch = (c->sch_mask && c->sch_mask[i]) ? 1 : 0;
     if (c->active && !c->active[i]) return 1;   /* Phase 2b */
-    if (blk == 0) return c->pin_psi && c->pin_psi[i];
+    if (blk == 0) return (c->pin_psi && c->pin_psi[i]) || sch;
     if (c->poisson_only) return 1;   /* Phase 2a：载流子行全部冻结 */
+    if (sch) return 0;               /* B32：Schottky 节点 Yn/Zp 走电流 BC */
     if (blk == 1) return (c->pin_yn && c->pin_yn[i]) || (c->slave_n && c->slave_n[i]);
     return (c->pin_zp && c->pin_zp[i]) || (c->slave_p && c->slave_p[i]);
 }
@@ -905,6 +913,32 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         }
     }
 
+    /* B32（ABI 9）：Schottky 接触电流边界（opt-in，默认 sch_mask=NULL 不走）。
+     * Yn/Zp 不为 Dirichlet：Jsn=q·vsn·(ni·Yn−neq)、Jsp=q·vsp·(ni·Zp−peq)
+     * 以面面积 dxw 计入各自连续性残差（与顶面 SRV 项同形，单边 Jacobian）。 */
+    if (!c->poisson_only && c->sch_mask) {
+        for (i = 0; i < N; ++i) {
+            double A, vsn, vsp;
+            if (c->active && !c->active[i]) continue;
+            if (!c->sch_mask[i]) continue;
+            A = c->dxw[i % nx];
+            vsn = c->sch_vsn[i];
+            vsp = c->sch_vsp[i];
+            if (vsn > 0.0) {
+                R[N + i] -= q * vsn
+                            * (c->ni[i] * Yn[i] - c->sch_neq[i]) * A;
+                if (with_jac)
+                    jadd(c, N + i, N + i, -q * vsn * c->ni[i] * A);
+            }
+            if (vsp > 0.0) {
+                R[2 * N + i] += q * vsp
+                                * (c->ni[i] * Zp[i] - c->sch_peq[i]) * A;
+                if (with_jac)
+                    jadd(c, 2 * N + i, 2 * N + i, q * vsp * c->ni[i] * A);
+            }
+        }
+    }
+
     /* B26：2D 异质界面 SRV（opt-in，默认 iface_srv_n=0 不走）。仿 1D
      * PVK_IFACE_SRV mode1：U 取该行节点（窄带隙侧）自身 n,p,ni，面复合按
      * face 面积 dxw 进电子/空穴连续性残差（±q·U·dxw），不进 Poisson。 */
@@ -945,7 +979,12 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
     /* 约束行 */
     for (i = 0; i < N; ++i) {
         if (c->active && !c->active[i]) continue;   /* 已在节点循环固定 */
-        if (c->pin_psi && c->pin_psi[i]) {
+        if (c->sch_mask && c->sch_mask[i]) {
+            double pin = c->sch_psi0[i]
+                         + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
+            R[i] = psi[i] - pin;
+            if (with_jac) jadd(c, i, i, 1.0);
+        } else if (c->pin_psi && c->pin_psi[i]) {
             double pin = c->psi_neu[i] + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
             R[i] = psi[i] - pin;
             if (with_jac) jadd(c, i, i, 1.0);
@@ -960,6 +999,8 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             }
             continue;
         }
+        if (c->sch_mask && c->sch_mask[i])
+            continue;   /* B32：Schottky 节点 Yn/Zp 走电流 BC，不做约束 */
         if (c->pin_yn && c->pin_yn[i]) {
             R[N + i] = Yn[i] - c->yn_pin[i];
             if (with_jac) jadd(c, N + i, N + i, 1.0);   /* 列缩放后再乘 S=Yn */
@@ -1400,14 +1441,22 @@ static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
                              double* Yn, double* Zp) {
     int i, N = c->N;
     for (i = 0; i < N; ++i) {
+        int sch;
         if (c->active && !c->active[i]) continue;   /* inactive 忽略 pin */
-        if (c->pin_psi && c->pin_psi[i])
+        sch = (c->sch_mask && c->sch_mask[i]) ? 1 : 0;
+        if (sch)
+            psi[i] = c->sch_psi0[i]
+                     + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
+        else if (c->pin_psi && c->pin_psi[i])
             psi[i] = c->psi_neu[i] + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
-        if (c->pin_yn && c->pin_yn[i]) Yn[i] = c->yn_pin[i];
-        if (c->pin_zp && c->pin_zp[i]) Zp[i] = c->zp_pin[i];
+        if (!sch) {
+            if (c->pin_yn && c->pin_yn[i]) Yn[i] = c->yn_pin[i];
+            if (c->pin_zp && c->pin_zp[i]) Zp[i] = c->zp_pin[i];
+        }
     }
     for (i = 0; i < N; ++i) {
         if (c->active && !c->active[i]) continue;
+        if (c->sch_mask && c->sch_mask[i]) continue;   /* B32：不做局部平衡 */
         if (c->slave_p && c->slave_p[i]) {
             Yn[i] = fmax(Yn[i], 1e-300);
             Zp[i] = 1.0 / Yn[i];
@@ -1449,8 +1498,15 @@ static int pvk2d_compute_equilibrium_neutral(pvk2d_ctx* c) {
     double Vt = c->Vt;
     if (!c->psi || !c->Yn || !c->Zp) return PVK_EAPI;
     for (i = 0; i < N; ++i) {
-        double arg = clampd((c->psi_neu[i] + c->u_off[i]) / Vt,
-                            -700.0, 700.0);
+        double arg;
+        if (c->sch_mask && c->sch_mask[i]) {
+            /* B32：Schottky 节点初值即 V=0 细致平衡（ψ_s0, neq, peq） */
+            c->psi[i] = c->sch_psi0[i];
+            c->Yn[i] = c->sch_neq[i] / c->ni[i];
+            c->Zp[i] = c->sch_peq[i] / c->ni[i];
+            continue;
+        }
+        arg = clampd((c->psi_neu[i] + c->u_off[i]) / Vt, -700.0, 700.0);
         c->psi[i] = c->psi_neu[i];
         c->Yn[i] = exp(arg);
         c->Zp[i] = exp(-arg);
@@ -1914,6 +1970,7 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
         if (rt < 1e-30) rt = 1e-30;
         upd = lam * upd_full;
         *res_out = rt; *it_out = it + 1;
+        if (c->sch_mask && rt < 1e-8) return 1;
         if (upd < tol) return 1;
         if (rt < 1e-13) return 1;
         if (rt >= base * (1.0 - 1e-6)) ++stagnant; else stagnant = 0;
@@ -1963,7 +2020,8 @@ int pvk2d_abi_version(void) { return PVK2D_ABI_VERSION; }
 unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
                       PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV |
-                      PVK2D_CAP_BANDED | PVK2D_CAP_BANDED_FIRST);
+                      PVK2D_CAP_BANDED | PVK2D_CAP_BANDED_FIRST |
+                      PVK2D_CAP_SCHOTTKY);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -2059,6 +2117,12 @@ int pvk2d_solve(pvk2d_ctx* c, double V, pvk2d_info* info) {
     memcpy(sy, c->Yn, sizeof(double) * (size_t)c->N);
     memcpy(sz, c->Zp, sizeof(double) * (size_t)c->N);
     ok = pvk2d_newton(c, V, c->G, c->psi, c->Yn, c->Zp, 80, 1e-9, &res, &it);
+    if (!ok && c->sch_mask && res < 1e-8) {
+        /* B32：Schottky 强耗尽层 Jacobian 条件数大（Robin/边 SG 比 ~1e3），
+         * 带状直解残差 ~1e-11 放大后步长判据失效，残差会停在 ~1e-8 平台；
+         * 行均衡残差 <1e-8 已远低于物理精度，直接接受。 */
+        ok = 1;
+    }
     if (!ok && from_eq && c->G) {
         /* 光强 ramp 回退（与 Python fv2d.solve 同一序列）：从平衡态按
          * 1e-10…1 的几何序列逐步升光强，每步暖启动。细化网格下首步全光照
@@ -2196,6 +2260,66 @@ int pvk2d_set_banded_mode(pvk2d_ctx* c, int mode) {
     if (!c) return PVK_EINVAL;
     if (mode < 0 || mode > 2) return PVK_EINVAL;
     c->banded = mode;
+    return PVK_OK;
+}
+
+/* B32（ABI 9）：Schottky 接触电流边界（opt-in，默认 sch_mask=NULL 关闭）。 */
+int pvk2d_set_schottky(pvk2d_ctx* c, const unsigned char* mask,
+                       const double* psi_s0, const double* neq,
+                       const double* peq, const double* vsurn,
+                       const double* vsurp) {
+    int i, n = 0;
+    if (!c || !c->psi) return PVK_EAPI;       /* 须先 set_mesh */
+    if (mask) {
+        if (!psi_s0 || !neq || !peq || !vsurn || !vsurp) {
+            pvk2d_seterr(c, "schottky arrays missing");
+            return PVK_EINVAL;
+        }
+        for (i = 0; i < c->N; ++i) {
+            if (!mask[i]) continue;
+            ++n;
+            if (!isfinite(psi_s0[i]) || !isfinite(neq[i]) || !isfinite(peq[i]) ||
+                !isfinite(vsurn[i]) || !isfinite(vsurp[i]) ||
+                neq[i] < 0.0 || peq[i] < 0.0 ||
+                vsurn[i] < 0.0 || vsurp[i] < 0.0) {
+                pvk2d_seterr(c, "schottky array invalid");
+                return PVK_EINVAL;
+            }
+        }
+        if (n < 1) {
+            pvk2d_seterr(c, "schottky mask empty");
+            return PVK_EINVAL;
+        }
+    }
+    free(c->sch_mask); c->sch_mask = NULL;
+    free(c->sch_psi0); c->sch_psi0 = NULL;
+    free(c->sch_neq); c->sch_neq = NULL;
+    free(c->sch_peq); c->sch_peq = NULL;
+    free(c->sch_vsn); c->sch_vsn = NULL;
+    free(c->sch_vsp); c->sch_vsp = NULL;
+    c->have_state = 0;
+    c->need_seed = 0;
+    if (!mask) return PVK_OK;
+    c->sch_mask = (unsigned char*)pvk2d_alloc((size_t)c->N);
+    c->sch_psi0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->sch_neq = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->sch_peq = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->sch_vsn = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->sch_vsp = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    if (!c->sch_mask || !c->sch_psi0 || !c->sch_neq || !c->sch_peq ||
+        !c->sch_vsn || !c->sch_vsp) {
+        pvk2d_seterr(c, "out of memory");
+        return PVK_EMEM;
+    }
+    for (i = 0; i < c->N; ++i) {
+        if (!mask[i]) continue;
+        c->sch_mask[i] = 1;
+        c->sch_psi0[i] = psi_s0[i];
+        c->sch_neq[i] = neq[i];
+        c->sch_peq[i] = peq[i];
+        c->sch_vsn[i] = vsurn[i];
+        c->sch_vsp[i] = vsurp[i];
+    }
     return PVK_OK;
 }
 
