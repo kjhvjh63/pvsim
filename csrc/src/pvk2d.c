@@ -732,10 +732,12 @@ static void pvk2d_trap_eval(const pvk2d_ctx* c, int i, double n, double p,
  * ΔE≤0 钳位 χ=1；χ<1e-300 或指数>700 截断为 0；log 参数 >0（1+非负）。 */
 static void pvk2d_ust_eval_loc(const pvk2d_ctx* c, double V, int i,
                                double psi0, double psi_xm, double psi_xp,
-                               double psi_ym, double psi_yp, double n, double p,
+                               double psi_ym, double psi_yp,
+                               int has_xm, int has_xp, int has_ym, int has_yp,
+                               double n, double p,
                                double* GTe, double* GTp,
                                double* dGedn, double* dGpdp) {
-    int nx = c->nx, ny = c->ny, r = i / nx, col = i % nx;
+    int r = i / c->nx;
     double Vt = c->Vt, T = Vt * PVK2D_Q / PVK2D_KB;
     double dpx, dpy, Ex, Ey, E;
     int hole;
@@ -746,22 +748,22 @@ static void pvk2d_ust_eval_loc(const pvk2d_ctx* c, double V, int i,
     if (dGedn) *dGedn = 0.0;
     if (dGpdp) *dGpdp = 0.0;
 
-    if (nx > 1) {
-        if (col == 0)
-            dpx = (psi_xp - psi0) / (c->x[1] - c->x[0]);
-        else if (col == nx - 1)
-            dpx = (psi0 - psi_xm) / (c->x[nx - 1] - c->x[nx - 2]);
-        else
-            dpx = (psi_xp - psi_xm) / (c->x[col + 1] - c->x[col - 1]);
-    } else dpx = 0.0;
-    if (ny > 1) {
-        if (r == 0)
-            dpy = (psi_yp - psi0) / (c->y[1] - c->y[0]);
-        else if (r == ny - 1)
-            dpy = (psi0 - psi_ym) / (c->y[ny - 1] - c->y[ny - 2]);
-        else
-            dpy = (psi_yp - psi_ym) / (c->y[r + 1] - c->y[r - 1]);
-    } else dpy = 0.0;
+    /* 场差分：邻点 inactive（电极/绝缘体）时退化为对侧单边差分（B33b：
+     * 界面行原中心差分跨到 inactive 行 ψ_neu 导致 E_y 反号→电子分支伪率） */
+    if (has_xm && has_xp)
+        dpx = (psi_xp - psi_xm) / (c->x[(i % c->nx) + 1] - c->x[(i % c->nx) - 1]);
+    else if (has_xp)
+        dpx = (psi_xp - psi0) / (c->x[(i % c->nx) + 1] - c->x[i % c->nx]);
+    else if (has_xm)
+        dpx = (psi0 - psi_xm) / (c->x[i % c->nx] - c->x[(i % c->nx) - 1]);
+    else dpx = 0.0;
+    if (has_ym && has_yp)
+        dpy = (psi_yp - psi_ym) / (c->y[r + 1] - c->y[r - 1]);
+    else if (has_yp)
+        dpy = (psi_yp - psi0) / (c->y[r + 1] - c->y[r]);
+    else if (has_ym)
+        dpy = (psi0 - psi_ym) / (c->y[r] - c->y[r - 1]);
+    else dpy = 0.0;
     Ex = -dpx; Ey = -dpy;
     E = sqrt(Ex * Ex + Ey * Ey);
     if (!(E > 0.0) || !isfinite(E)) return;
@@ -819,11 +821,16 @@ static void pvk2d_ust_eval(const pvk2d_ctx* c, double V, int i,
                            double* dGedn, double* dGpdp) {
     int nx = c->nx, ny = c->ny, r = i / nx, col = i % nx;
     double psi0 = psi[i];
-    double psi_xm = (col > 0) ? psi[i - 1] : psi0;
-    double psi_xp = (col < nx - 1) ? psi[i + 1] : psi0;
-    double psi_ym = (r > 0) ? psi[i - nx] : psi0;
-    double psi_yp = (r < ny - 1) ? psi[i + nx] : psi0;
+    int has_xm = (col > 0) && (!c->active || c->active[i - 1]);
+    int has_xp = (col < nx - 1) && (!c->active || c->active[i + 1]);
+    int has_ym = (r > 0) && (!c->active || c->active[i - nx]);
+    int has_yp = (r < ny - 1) && (!c->active || c->active[i + nx]);
+    double psi_xm = has_xm ? psi[i - 1] : psi0;
+    double psi_xp = has_xp ? psi[i + 1] : psi0;
+    double psi_ym = has_ym ? psi[i - nx] : psi0;
+    double psi_yp = has_yp ? psi[i + nx] : psi0;
     pvk2d_ust_eval_loc(c, V, i, psi0, psi_xm, psi_xp, psi_ym, psi_yp,
+                       has_xm, has_xp, has_ym, has_yp,
                        n, p, GTe, GTp, dGedn, dGpdp);
 }
 
@@ -1092,17 +1099,21 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                  * 致 Newton 残差平台）：列 = i、x/y 邻居（行内均有非零元）。 */
                 int nx_ = c->nx, ny_ = c->ny, rr = i / nx_, cc = i % nx_;
                 int kk, nk = 0, cols[5];
+                int has_xm = (cc > 0) && (!c->active || c->active[i - 1]);
+                int has_xp = (cc < nx_ - 1) && (!c->active || c->active[i + 1]);
+                int has_ym = (rr > 0) && (!c->active || c->active[i - nx_]);
+                int has_yp = (rr < ny_ - 1) && (!c->active || c->active[i + nx_]);
                 double psi0 = psi[i];
-                double pxm = (cc > 0) ? psi[i - 1] : psi0;
-                double pxp = (cc < nx_ - 1) ? psi[i + 1] : psi0;
-                double pym = (rr > 0) ? psi[i - nx_] : psi0;
-                double pyp = (rr < ny_ - 1) ? psi[i + nx_] : psi0;
+                double pxm = has_xm ? psi[i - 1] : psi0;
+                double pxp = has_xp ? psi[i + 1] : psi0;
+                double pym = has_ym ? psi[i - nx_] : psi0;
+                double pyp = has_yp ? psi[i + nx_] : psi0;
                 const double hpsi = 1e-6;
                 cols[nk++] = i;
-                if (cc > 0) cols[nk++] = i - 1;
-                if (cc < nx_ - 1) cols[nk++] = i + 1;
-                if (rr > 0) cols[nk++] = i - nx_;
-                if (rr < ny_ - 1) cols[nk++] = i + nx_;
+                if (has_xm) cols[nk++] = i - 1;
+                if (has_xp) cols[nk++] = i + 1;
+                if (has_ym) cols[nk++] = i - nx_;
+                if (has_yp) cols[nk++] = i + nx_;
                 for (kk = 0; kk < nk; ++kk) {
                     double a0 = psi0, axm = pxm, axp = pxp;
                     double aym = pym, ayp = pyp;
@@ -1114,6 +1125,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                     else if (k == i - nx_) aym = pym + hpsi;
                     else ayp = pyp + hpsi;
                     pvk2d_ust_eval_loc(c, V, i, a0, axm, axp, aym, ayp,
+                                       has_xm, has_xp, has_ym, has_yp,
                                        n, p, &ge2, &gp2, NULL, NULL);
                     ge2 *= c->ust_scale;
                     gp2 *= c->ust_scale;
