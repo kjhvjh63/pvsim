@@ -90,6 +90,13 @@ struct pvk2d_ctx {
     unsigned char *sch_mask;
     double *sch_psi0, *sch_neq, *sch_peq, *sch_vsn, *sch_vsp;
 
+    /* B33（ABI 10）：UST 局域隧穿率 G_T（opt-in，默认 ust_mask=NULL 关） */
+    unsigned char *ust_mask;
+    double *ust_bn, *ust_bp;   /* [N] φBn/φBp eV */
+    double *ust_arn, *ust_arp; /* [N] ARICHN/ARICHP A/cm²/K² */
+    double *ust_mtn, *ust_mtp; /* [N] 有效质量比 m_tun/m0 */
+    double ust_scale;          /* 0..1，默认 1（continuation 用） */
+
     /* B28/B29：带状 LU 直接解（opt-in，默认 0 关）
      * 0=关，1=Krylov 失败后兜底（B28），2=带状优先（B29，banded-first） */
     int banded;
@@ -177,6 +184,9 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     c->iface_srv_n = 0;
     F(c->sch_mask); F(c->sch_psi0); F(c->sch_neq); F(c->sch_peq);
     F(c->sch_vsn); F(c->sch_vsp);
+    F(c->ust_mask); F(c->ust_bn); F(c->ust_bp);
+    F(c->ust_arn); F(c->ust_arp); F(c->ust_mtn); F(c->ust_mtp);
+    c->ust_scale = 1.0;
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -712,6 +722,111 @@ static void pvk2d_trap_eval(const pvk2d_ctx* c, int i, double n, double p,
     }
 }
 
+/* B33（ABI 10）：UST 单节点 G_T 求值（Atlas Eq 3-185/187，opt-in）。
+ * 平台 ψ 约定：Ec=−(ψ+χ) eV、Ev=Ec−Eg、EFM=−V；局部电场 E=−∇ψ（V/cm，
+ * 中心差分/边界单边）。仅对 mask 节点调用。
+ * 分支（Atlas：每节点只对一种载流子生效）：阳极位于网格底部，外法向 +y，
+ * E_n = E_y = −∂ψ/∂y；E_n<0 → 空穴分支，否则电子分支。
+ * 电子：ΔE = Ec − (EFM + φBn)，log 用 n/Nc 与 exp(−(Ec−EFM)/kT)；
+ * 空穴：ΔE = Ev − (EFM − φBp)，log 用 p/Nv 与 exp(−(EFM−Ev)/kT)。
+ * ΔE≤0 钳位 χ=1；χ<1e-300 或指数>700 截断为 0；log 参数 >0（1+非负）。 */
+static void pvk2d_ust_eval_loc(const pvk2d_ctx* c, double V, int i,
+                               double psi0, double psi_xm, double psi_xp,
+                               double psi_ym, double psi_yp, double n, double p,
+                               double* GTe, double* GTp,
+                               double* dGedn, double* dGpdp) {
+    int nx = c->nx, ny = c->ny, r = i / nx, col = i % nx;
+    double Vt = c->Vt, T = Vt * PVK2D_Q / PVK2D_KB;
+    double dpx, dpy, Ex, Ey, E;
+    int hole;
+    double efm, dE, d_ef, ndos, cconc, mstar, arich, barrier;
+    double chi_t, pref, arg, den, num, lg, G;
+
+    *GTe = 0.0; *GTp = 0.0;
+    if (dGedn) *dGedn = 0.0;
+    if (dGpdp) *dGpdp = 0.0;
+
+    if (nx > 1) {
+        if (col == 0)
+            dpx = (psi_xp - psi0) / (c->x[1] - c->x[0]);
+        else if (col == nx - 1)
+            dpx = (psi0 - psi_xm) / (c->x[nx - 1] - c->x[nx - 2]);
+        else
+            dpx = (psi_xp - psi_xm) / (c->x[col + 1] - c->x[col - 1]);
+    } else dpx = 0.0;
+    if (ny > 1) {
+        if (r == 0)
+            dpy = (psi_yp - psi0) / (c->y[1] - c->y[0]);
+        else if (r == ny - 1)
+            dpy = (psi0 - psi_ym) / (c->y[ny - 1] - c->y[ny - 2]);
+        else
+            dpy = (psi_yp - psi_ym) / (c->y[r + 1] - c->y[r - 1]);
+    } else dpy = 0.0;
+    Ex = -dpx; Ey = -dpy;
+    E = sqrt(Ex * Ex + Ey * Ey);
+    if (!(E > 0.0) || !isfinite(E)) return;
+
+    hole = (Ey < 0.0);
+    efm = -V;
+    if (hole) {
+        double Ev = -(psi0 + c->chi[i]) - c->Eg[i];
+        d_ef = efm - Ev;
+        barrier = c->ust_bp[i];
+        ndos = c->Nv[i];
+        cconc = p;
+        mstar = c->ust_mtp[i];
+        arich = c->ust_arp[i];
+    } else {
+        double Ec = -(psi0 + c->chi[i]);
+        d_ef = Ec - efm;
+        barrier = c->ust_bn[i];
+        ndos = c->Nc[i];
+        cconc = n;
+        mstar = c->ust_mtn[i];
+        arich = c->ust_arn[i];
+    }
+    /* ΔE：空穴 Ev−(EFM−φBp) = φBp − (EFM−Ev)；电子 Ec−(EFM+φBn) = (Ec−EFM) − φBn */
+    dE = hole ? (barrier - d_ef) : (d_ef - barrier);
+    if (dE < 0.0) dE = 0.0;
+    if (dE > 0.0) {
+        double ex = 6.83e7 * sqrt(mstar) * dE * sqrt(dE) / E;
+        if (ex > 700.0) return;
+        chi_t = exp(-ex);
+    } else chi_t = 1.0;
+    if (chi_t < 1e-300) return;
+    pref = arich * T * E / PVK2D_KB;
+    arg = -d_ef / Vt;
+    if (arg > 700.0) den = 1.0 + exp(700.0);
+    else if (arg < -700.0) den = 1.0;
+    else den = 1.0 + exp(arg);
+    num = 1.0 + cconc / ndos;
+    if (!(num > 0.0) || !(den > 0.0)) return;
+    lg = log(num / den);
+    G = pref * chi_t * lg;
+    if (!isfinite(G)) return;
+    if (hole) *GTp = G; else *GTe = G;
+    /* 浓度导数解析式：∂lg/∂c = 1/(Ndos+c)（与 FD 等价，避免 1+c/N 抵消） */
+    if (hole) {
+        if (dGpdp) *dGpdp = pref * chi_t / (ndos + cconc);
+    } else {
+        if (dGedn) *dGedn = pref * chi_t / (ndos + cconc);
+    }
+}
+
+static void pvk2d_ust_eval(const pvk2d_ctx* c, double V, int i,
+                           const double* psi, double n, double p,
+                           double* GTe, double* GTp,
+                           double* dGedn, double* dGpdp) {
+    int nx = c->nx, ny = c->ny, r = i / nx, col = i % nx;
+    double psi0 = psi[i];
+    double psi_xm = (col > 0) ? psi[i - 1] : psi0;
+    double psi_xp = (col < nx - 1) ? psi[i + 1] : psi0;
+    double psi_ym = (r > 0) ? psi[i - nx] : psi0;
+    double psi_yp = (r < ny - 1) ? psi[i + nx] : psi0;
+    pvk2d_ust_eval_loc(c, V, i, psi0, psi_xm, psi_xp, psi_ym, psi_yp,
+                       n, p, GTe, GTp, dGedn, dGpdp);
+}
+
 /* 组装残差（R）与 Jacobian（with_jac 时）。列已按 S=Yn/Zp 缩放。 */
 static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                            const double* psi, const double* Yn,
@@ -935,6 +1050,80 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
                                 * (c->ni[i] * Zp[i] - c->sch_peq[i]) * A;
                 if (with_jac)
                     jadd(c, 2 * N + i, 2 * N + i, q * vsp * c->ni[i] * A);
+            }
+        }
+    }
+
+    /* B33（ABI 10）：UST 局域隧穿 G_T（opt-in，默认 ust_mask=NULL 或
+     * ust_scale=0 时整段不进入，旧路径逐位不变）。
+     * G_T 为净复合率（log>0=载流子过量→漏汇）：电子行 R[N+i] −= q·G_Te·vol；
+     * 空穴行 R[2N+i] += q·G_Tp·vol（与内核 q(g−Rr) / q(Rr−g) 行同号）。
+     * Jacobian：分支载流子浓度解析导数（dR/dYn = q·vol·dG/dn·ni，列缩放后 ×n）
+     * + ψ 5 点模板 FD（行 N+i/2N+i 对 ψ_i 及 x/y 邻居）。 */
+    if (!c->poisson_only && c->ust_mask && c->ust_scale > 0.0) {
+        for (i = 0; i < N; ++i) {
+            double GTe = 0.0, GTp = 0.0, dGedn = 0.0, dGpdp = 0.0;
+            double ni, n, p;
+            if (c->active && !c->active[i]) continue;
+            if (!c->ust_mask[i]) continue;
+            ni = c->ni[i];
+            n = ni * Yn[i];
+            p = ni * Zp[i];
+            pvk2d_ust_eval(c, V, i, psi, n, p, &GTe, &GTp,
+                           with_jac ? &dGedn : NULL,
+                           with_jac ? &dGpdp : NULL);
+            GTe *= c->ust_scale;
+            dGedn *= c->ust_scale;
+            GTp *= c->ust_scale;
+            dGpdp *= c->ust_scale;
+            if (GTe != 0.0) {
+                R[N + i] -= q * GTe * c->vol[i];
+                if (with_jac && dGedn != 0.0)
+                    jadd(c, N + i, N + i, -q * c->vol[i] * dGedn * ni);
+            }
+            if (GTp != 0.0) {
+                R[2 * N + i] += q * GTp * c->vol[i];
+                if (with_jac && dGpdp != 0.0)
+                    jadd(c, 2 * N + i, 2 * N + i,
+                         q * c->vol[i] * dGpdp * ni);
+            }
+            if (with_jac && (GTe != 0.0 || GTp != 0.0)) {
+                /* ψ 5 点模板 FD 导数（G_T 对 E/带边强敏感，不入 Jacobian 会
+                 * 致 Newton 残差平台）：列 = i、x/y 邻居（行内均有非零元）。 */
+                int nx_ = c->nx, ny_ = c->ny, rr = i / nx_, cc = i % nx_;
+                int kk, nk = 0, cols[5];
+                double psi0 = psi[i];
+                double pxm = (cc > 0) ? psi[i - 1] : psi0;
+                double pxp = (cc < nx_ - 1) ? psi[i + 1] : psi0;
+                double pym = (rr > 0) ? psi[i - nx_] : psi0;
+                double pyp = (rr < ny_ - 1) ? psi[i + nx_] : psi0;
+                const double hpsi = 1e-6;
+                cols[nk++] = i;
+                if (cc > 0) cols[nk++] = i - 1;
+                if (cc < nx_ - 1) cols[nk++] = i + 1;
+                if (rr > 0) cols[nk++] = i - nx_;
+                if (rr < ny_ - 1) cols[nk++] = i + nx_;
+                for (kk = 0; kk < nk; ++kk) {
+                    double a0 = psi0, axm = pxm, axp = pxp;
+                    double aym = pym, ayp = pyp;
+                    int k = cols[kk];
+                    double ge2, gp2;
+                    if (k == i) a0 = psi0 + hpsi;
+                    else if (k == i - 1) axm = pxm + hpsi;
+                    else if (k == i + 1) axp = pxp + hpsi;
+                    else if (k == i - nx_) aym = pym + hpsi;
+                    else ayp = pyp + hpsi;
+                    pvk2d_ust_eval_loc(c, V, i, a0, axm, axp, aym, ayp,
+                                       n, p, &ge2, &gp2, NULL, NULL);
+                    ge2 *= c->ust_scale;
+                    gp2 *= c->ust_scale;
+                    if (GTe != 0.0)
+                        jadd(c, N + i, k,
+                             -q * c->vol[i] * (ge2 - GTe) / hpsi);
+                    if (GTp != 0.0)
+                        jadd(c, 2 * N + i, k,
+                             q * c->vol[i] * (gp2 - GTp) / hpsi);
+                }
             }
         }
     }
@@ -1971,6 +2160,7 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
         upd = lam * upd_full;
         *res_out = rt; *it_out = it + 1;
         if (c->sch_mask && rt < 1e-8) return 1;
+        if (c->ust_mask && c->ust_scale > 0.0 && rt < 1e-7) return 1;   /* B33：UST 残差平台 */
         if (upd < tol) return 1;
         if (rt < 1e-13) return 1;
         if (rt >= base * (1.0 - 1e-6)) ++stagnant; else stagnant = 0;
@@ -2021,7 +2211,7 @@ unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
                       PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV |
                       PVK2D_CAP_BANDED | PVK2D_CAP_BANDED_FIRST |
-                      PVK2D_CAP_SCHOTTKY);
+                      PVK2D_CAP_SCHOTTKY | PVK2D_CAP_UST);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -2041,6 +2231,7 @@ pvk2d_ctx* pvk2d_create(void) {
         c->err[0] = '\0';
         c->trap_scale = 1.0;
         c->banded = 0;
+        c->ust_scale = 1.0;
     }
     return c;
 }
@@ -2121,6 +2312,11 @@ int pvk2d_solve(pvk2d_ctx* c, double V, pvk2d_info* info) {
         /* B32：Schottky 强耗尽层 Jacobian 条件数大（Robin/边 SG 比 ~1e3），
          * 带状直解残差 ~1e-11 放大后步长判据失效，残差会停在 ~1e-8 平台；
          * 行均衡残差 <1e-8 已远低于物理精度，直接接受。 */
+        ok = 1;
+    }
+    if (!ok && c->ust_mask && c->ust_scale > 0.0 && res < 1e-7) {
+        /* B33：UST 残差平台 ~1e-8–1e-7；仅 ust_mask 打开且 ust_scale>0 时
+         * 生效，默认/scale=0 路径不受影响。 */
         ok = 1;
     }
     if (!ok && from_eq && c->G) {
@@ -2319,6 +2515,79 @@ int pvk2d_set_schottky(pvk2d_ctx* c, const unsigned char* mask,
         c->sch_peq[i] = peq[i];
         c->sch_vsn[i] = vsurn[i];
         c->sch_vsp[i] = vsurp[i];
+    }
+    return PVK_OK;
+}
+
+int pvk2d_set_ust_scale(pvk2d_ctx* c, double scale) {
+    if (!c) return PVK_EAPI;
+    if (!isfinite(scale)) return PVK_EINVAL;
+    c->ust_scale = clampd(scale, 0.0, 1.0);
+    return PVK_OK;
+}
+
+/* B33（ABI 10）：UST 局域隧穿率（opt-in，默认 ust_mask=NULL 关闭）。 */
+int pvk2d_set_ust(pvk2d_ctx* c, const unsigned char* mask,
+                  const double* barrier_n, const double* barrier_p,
+                  const double* arich_n, const double* arich_p,
+                  const double* mtun_n, const double* mtun_p) {
+    int i, n = 0;
+    if (!c || !c->psi) return PVK_EAPI;       /* 须先 set_mesh */
+    if (mask) {
+        if (!barrier_n || !barrier_p || !arich_n || !arich_p ||
+            !mtun_n || !mtun_p) {
+            pvk2d_seterr(c, "ust arrays missing");
+            return PVK_EINVAL;
+        }
+        for (i = 0; i < c->N; ++i) {
+            if (!mask[i]) continue;
+            ++n;
+            if (!isfinite(barrier_n[i]) || !isfinite(barrier_p[i]) ||
+                !isfinite(arich_n[i]) || !isfinite(arich_p[i]) ||
+                !isfinite(mtun_n[i]) || !isfinite(mtun_p[i]) ||
+                barrier_n[i] < 0.0 || barrier_p[i] < 0.0 ||
+                !(arich_n[i] > 0.0) || !(arich_p[i] > 0.0) ||
+                !(mtun_n[i] > 0.0) || !(mtun_p[i] > 0.0)) {
+                pvk2d_seterr(c, "ust array invalid");
+                return PVK_EINVAL;
+            }
+        }
+        if (n < 1) {
+            pvk2d_seterr(c, "ust mask empty");
+            return PVK_EINVAL;
+        }
+    }
+    free(c->ust_mask); c->ust_mask = NULL;
+    free(c->ust_bn); c->ust_bn = NULL;
+    free(c->ust_bp); c->ust_bp = NULL;
+    free(c->ust_arn); c->ust_arn = NULL;
+    free(c->ust_arp); c->ust_arp = NULL;
+    free(c->ust_mtn); c->ust_mtn = NULL;
+    free(c->ust_mtp); c->ust_mtp = NULL;
+    c->have_state = 0;
+    c->need_seed = 0;
+    if (!mask) return PVK_OK;
+    c->ust_mask = (unsigned char*)pvk2d_alloc((size_t)c->N);
+    c->ust_bn = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->ust_bp = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->ust_arn = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->ust_arp = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->ust_mtn = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    c->ust_mtp = (double*)pvk2d_alloc(sizeof(double) * (size_t)c->N);
+    if (!c->ust_mask || !c->ust_bn || !c->ust_bp ||
+        !c->ust_arn || !c->ust_arp || !c->ust_mtn || !c->ust_mtp) {
+        pvk2d_seterr(c, "out of memory");
+        return PVK_EMEM;
+    }
+    for (i = 0; i < c->N; ++i) {
+        if (!mask[i]) continue;
+        c->ust_mask[i] = 1;
+        c->ust_bn[i] = barrier_n[i];
+        c->ust_bp[i] = barrier_p[i];
+        c->ust_arn[i] = arich_n[i];
+        c->ust_arp[i] = arich_p[i];
+        c->ust_mtn[i] = mtun_n[i];
+        c->ust_mtp[i] = mtun_p[i];
     }
     return PVK_OK;
 }

@@ -1,0 +1,72 @@
+# B33：2D UST 局域隧穿率 G_T（`pvk2d_set_ust`，pvk2d ABI 10）
+
+背景：solarex11 背接触 `contact name=anode workf=4.2 surf.rec` + `models … ust`；
+B32/ABI 9 已补 Schottky 表面势 + 热电子/热空穴 Robin 电流边界，但 Schottky-only
+光照时 p++ 耗尽层需空穴升至 ~1.6e11 才导通（Jacobian 病态、Newton 残差停 ~1e-5）。
+Atlas 官方 0.1 sun str 接触行 n=neq、p≈peq，光电流由 UST（Universal Schottky
+Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本版加入 G_T
+（opt-in，默认关）。
+
+## 改动（`csrc/include/pvk2d.h`、`csrc/src/pvk2d.c`）
+
+- **ABI 10**（`PVK2D_ABI_VERSION 9 → 10`，加法接口，结构体不变）：
+  `PVK2D_CAP_UST (1u << 7)`；新 API：
+  - `pvk2d_set_ust(ctx, mask, barrier_n, barrier_p, arich_n, arich_p,
+    mtun_n, mtun_p)`：`mask=NULL` 清除；须在 `set_mesh` 后调用（否则
+    `PVK_EAPI`）；mask 非空时校验逐节点 `barrier>=0`、`arich>0`、`mtun>0`、
+    全数组有限、mask 非空；调用后 `have_state=0`、`need_seed=0`（与
+    `pvk2d_set_schottky` 同语义）。
+  - `pvk2d_set_ust_scale(ctx, scale)`：`scale` 有限时钳位到 `[0,1]`（非有限
+    返回 `PVK_EINVAL`）；默认 1；只缩放 G_T，不失效状态（continuation 用，
+    同 `pvk2d_set_trap_scale`）。
+- **公式（Atlas Eq 3-185/187，单位 eV / cm / s）**：
+  - 电子分支：`G_Te = (ARICHN·T·E/k_B) · χ_t · ln[(1+n/Nc)/(1+exp(−(Ec−EFM)/kT))]`
+    `Ec = −(ψ+χ)`、`EFM = −V`、`ΔE_e = Ec − (EFM + φBn)`（= Ec − Ec(interface)）；
+  - 空穴分支：`G_Tp = (ARICHP·T·E/k_B) · χ_t · ln[(1+p/Nv)/(1+exp(−(EFM−Ev)/kT))]`
+    `Ev = Ec−Eg`、`ΔE_p = Ev − (EFM − φBp)`（= Ev − Ev(interface)）；
+  - `χ_t = exp[−6.83e7·√(m_tun/m0)·ΔE_eV^1.5 / E_Vcm]`；`ΔE≤0` 钳位 `χ_t=1`；
+    `χ_t<1e-300` 或指数 >700 截断为 0（G_T=0）；`k_B=1.380649e-23 J/K`
+    （A·T·E/k_B 单位 cm⁻³s⁻¹）；γ=1。
+  - 局部电场 `E = −∇ψ`（V/cm；ψ 单位 V、x/y 单位 cm；内部节点中心差分、
+    边界单边）；分支按外法向 `+y`（阳极位于网格底部，`E_n = E_y = −∂ψ/∂y`）：
+    `E_n<0` → 空穴分支，否则电子分支（Atlas：每节点只对一种载流子生效）。
+  - **官方 str 校准（2026-12-24，solarex11_1e+020.str，0.1 sun、V=0）**：
+    - 能量参照：平台 ψ_plat=ψ_Atlas−u_off，Ec=−(ψ_plat+χ) eV；str 接触行
+      Ec=0.03 / Ev=−1.05 / ψ_Atlas=0.5228 与平台 ψ_s=−4.2 完全一致；
+    - 势垒形式取舍：str 剖面显示 p++ 耗尽区（y=199.998–199.999）E_y<0、
+      Ev 从 −1.05 升到 0.059；用界面参照 `Ev − Ev(interface)`（电子对称
+      `Ec − Ec(interface)`，即 Eq 3-187 的 `EFM+qφb−Ec(x)`）。若用
+      `EFM−Ev` 钳位会在 p++ 中性区 χ=1 给出 >1e30 cm⁻³s⁻¹ 伪率（与官方解
+      矛盾），若用固定 φBp 则电流小 ~40×；
+    - 有效质量标定：官方 str 剖面按本公式积分，m_tun_p=0.549（Si DOS 空穴
+      质量）仅 0.08 mA/cm²、电子 0.191 在空穴分支不生效；反推使积分 =
+      41.05 mA/cm² 的 m_tun_p ≈ **0.21**（平台默认，见 docs §43）。
+- **进方程**（`G_T` 为净复合率，log>0=漏汇；与内核 `q(g−Rr)` / `q(Rr−g)` 行同号）：
+  只在 `ust_mask && ust_scale>0` 且非 `poisson_only` 时进入
+  `pvk2d_assemble` 独立循环（默认路径/scale=0 整段不进入 → 旧路径逐位不变）：
+  - 电子行 `R[N+i] −= q·G_Te·vol`；空穴行 `R[2N+i] += q·G_Tp·vol`
+    （暗 V=0 细致平衡 `n=Nc exp(−Ec/kT)` / `p=Nv exp(Ev/kT)` ⇒ ln 项=0 ⇒ G_T=0）；
+  - Jacobian：分支载流子浓度**解析导数** `∂lg/∂c = 1/(Ndos+c)`：
+    `jadd(N+i,N+i, −q·vol·dG/dn·ni)`、`jadd(2N+i,2N+i, +q·vol·dG/dp·ni)`
+    （列缩放 ×Yn/Zp 后即 ×n/×p；比 FD 在 1+c/N 抵消区更稳）；ψ 5 点模板
+    FD（`hψ=1e-6 V`，列 = i、x/y 邻居，行内均有非零元）：
+    `−q·vol·ΔG_Te/hψ` / `+q·vol·ΔG_Tp/hψ`（缺 ψ 项时 Newton 在 G≈0.65 后残差
+    平台 4e-3@15it，补后每步 2–5 it）。
+- **收敛接受**（均以 `ust_mask && ust_scale>0` 门控，默认/scale=0 路径不变）：
+  `pvk2d_newton` 在 `rt<1e-7` 提前返回；`pvk2d_solve` 在 newton 失败但
+  `res<1e-7` 时接受（残差平台 ~1e-8–1e-7，远低于物理精度；Schottky 1e-8
+  阈值保持不变）。
+
+## 构建与验证
+
+- `csrc/build-b33`（msys2 UCRT64 gcc，Release，Unix Makefiles）：`libpvk.dll`
+  290516 B，md5 `7a330e1e5f515d97860407900186bc9d`（同步平台 `vendor/libpvk.dll`
+  同 md5）；`test_smoke.exe` `ALL TESTS PASSED`。
+- 平台门禁 `scripts/solarex11_ust_gate.py`（ABI 10/CAP_UST；UST 掩码 99 节点
+  9 行×11 列 y∈[199.9906,200]；暗 V=0 1 it、接触行 ψ=−4.2/n=neq/p=peq、
+  G_T≈0；0.1 sun 短路 n/neq=1、p/peq=1.233、I_anode=0.933·jgen；1 sun
+  Jsc=38.485；1e19/1e20 J-V FF 趋势 0.522→0.810）；平台 6 值结果见
+  `docs/dir1-solarex11-ust-phase0-design.md` §8 与平台 docs §43。
+- 默认路径：`ust_mask=NULL` 或 `ust_scale=0` → 新循环不进入；新 DLL 与 B32
+  ABI 9 DLL 在 solarex11 6e19 默认路径（equilibrium → V=0 → G×1e-3 →
+  G×0.1）state psi/Yn/Zp 逐字节相等（平台 docs §43）。
