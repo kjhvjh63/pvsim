@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 8
+#define PVK2D_ABI_VERSION 9  /* ABI 9：追加 pvk2d_set_schottky（B32，opt-in） */
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -203,6 +203,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_IFACE_SRV  (1u << 3)   /* pvk2d_set_iface_srv 可用（B26） */
 #define PVK2D_CAP_BANDED     (1u << 4)   /* pvk2d_set_banded 可用（B28） */
 #define PVK2D_CAP_BANDED_FIRST (1u << 5) /* pvk2d_set_banded_mode 可用（B29） */
+#define PVK2D_CAP_SCHOTTKY   (1u << 6)   /* pvk2d_set_schottky 可用（B32/ABI 9） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -251,6 +252,21 @@ PVK_API int pvk2d_set_banded(pvk2d_ctx* ctx, int on);
  * pvk2d_set_banded(1)），2=带状优先（优先用带状 LU 直接解作 Newton 方向，成功
  * 则跳过 Krylov 与迭代精化；失败回落原有 Krylov 链）。可在 solve 前调用。 */
 PVK_API int pvk2d_set_banded_mode(pvk2d_ctx* ctx, int mode);
+
+/* B32（ABI 9）：Schottky 接触电流边界（opt-in，默认关）。
+ * mask[N] 1=该节点为 Schottky 接触节点（须在 set_mesh 之后调用；NULL 清除）：
+ *   ψ 行改为 Dirichlet：ψ = psi_s0[i] + (pin_anod[i] ? V : 0)（阳极扫压）；
+ *   Yn/Zp 不再钉扎（忽略 pin_yn/pin_zp/slave），改为热电子/热空穴电流 BC
+ *   （Atlas Eq 3-181/182，无势垒降低）：
+ *     Jsn = q·vsurn[i]·(ni·Yn − neq[i])  （电子行减，面面积 dxw[i%nx]）
+ *     Jsp = q·vsurp[i]·(ni·Zp − peq[i])  （空穴行加，面面积 dxw[i%nx]）
+ *   psi_s0/neq/peq/vsurn/vsurp 长度 N（vs=0 关闭该载流子项；neq/peq>=0）。
+ *   调用后内部状态失效（下次 equilibrium/solve 重建；neutral 初值在 Schottky
+ *   节点直接取 ψ=psi_s0、Yn=neq/ni、Zp=peq/ni）。 */
+PVK_API int pvk2d_set_schottky(pvk2d_ctx* ctx, const unsigned char* mask,
+                               const double* psi_s0, const double* neq,
+                               const double* peq, const double* vsurn,
+                               const double* vsurp);
 
 #ifdef __cplusplus
 }
