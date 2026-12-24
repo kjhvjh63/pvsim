@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 7
+#define PVK2D_ABI_VERSION 8
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -44,12 +44,18 @@ enum pvk2d_field {
     PVK2D_PHIP = 4
 };
 
-/* 逐层缺陷 DOS 表（log10 网格 + log10 T）。 */
+/* 逐层缺陷 DOS 表（log10 网格 + log10 T；B31/ABI 8 追加稳态俘获电荷表）。 */
 typedef struct {
     int    ngrid;
     const double* log_n;
     const double* log_p;
     const double* log_t;
+    /* B31/ABI 8：DOS 稳态俘获电荷 log10 分量（ngrid² row-major，行=log_n，
+     * 列=log_p）：Q/q = 10^log_qp − 10^log_qn（正电荷为正，cm^-3）进
+     * Poisson（与 1D ABI 8 defect_log_qp/log_qn 同口径）。两指针任一 NULL
+     * = 关闭（默认，旧行为逐位不变）。 */
+    const double* log_qp;
+    const double* log_qn;
 } pvk2d_dos_table;
 
 /* 单能级陷阱（ABI 6）：占据用 Atlas 式捕获/发射，电荷进 Poisson，

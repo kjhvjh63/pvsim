@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
     int ngrid;
     double *log_n, *log_p, *log_t;
+    double *log_qp, *log_qn;   /* B31/ABI 8：DOS 稳态俘获电荷分量 */
 } pvk2d_dos_owned;
 
 struct pvk2d_ctx {
@@ -179,6 +180,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     if (c->dos) {
         for (int k = 0; k < c->n_dos; k++) {
             F(c->dos[k].log_n); F(c->dos[k].log_p); F(c->dos[k].log_t);
+            F(c->dos[k].log_qp); F(c->dos[k].log_qn);
         }
         F(c->dos);
     }
@@ -377,6 +379,18 @@ int pvk2d_set_mesh(pvk2d_ctx* c, const pvk2d_mesh* m) {
             memcpy(c->dos[k].log_p, t->log_p, sizeof(double) * (size_t)ng);
             memcpy(c->dos[k].log_t, t->log_t,
                    sizeof(double) * (size_t)ng * (size_t)ng);
+            if (t->log_qp && t->log_qn) {
+                c->dos[k].log_qp = (double*)pvk2d_alloc(
+                    sizeof(double) * (size_t)ng * (size_t)ng);
+                c->dos[k].log_qn = (double*)pvk2d_alloc(
+                    sizeof(double) * (size_t)ng * (size_t)ng);
+                if (!c->dos[k].log_qp || !c->dos[k].log_qn)
+                    return PVK_EMEM;
+                memcpy(c->dos[k].log_qp, t->log_qp,
+                       sizeof(double) * (size_t)ng * (size_t)ng);
+                memcpy(c->dos[k].log_qn, t->log_qn,
+                       sizeof(double) * (size_t)ng * (size_t)ng);
+            }
         }
     }
     c->mun0 = (double*)pvk2d_alloc(sizeof(double) * (size_t)N);
@@ -594,6 +608,51 @@ static double pvk2d_dos_T(const pvk2d_ctx* c, int i, double n, double p) {
     return pow(10.0, z);
 }
 
+/* B31/ABI 8：缺陷 DOS 稳态俘获电荷 Q/q = 10^log_qp − 10^log_qn（cm^-3，
+ * 正值=正电荷），与 pvk2d_dos_T 同网格双线性插值；指针缺失返回 0.0。 */
+static double pvk2d_dos_q(const pvk2d_ctx* c, int i, double n, double p) {
+    int di = c->dos_idx ? c->dos_idx[i] : -1;
+    if (!c->dos || di < 0 || di >= c->n_dos) return 0.0;
+    const pvk2d_dos_owned* t = &c->dos[di];
+    if (t->ngrid < 2 || !t->log_n || !t->log_p ||
+        !t->log_qp || !t->log_qn) return 0.0;
+    double ln = log10(fmax(n, 1e-300));
+    double lp = log10(fmax(p, 1e-300));
+    if (ln < t->log_n[0]) ln = t->log_n[0];
+    if (ln > t->log_n[t->ngrid - 1]) ln = t->log_n[t->ngrid - 1];
+    if (lp < t->log_p[0]) lp = t->log_p[0];
+    if (lp > t->log_p[t->ngrid - 1]) lp = t->log_p[t->ngrid - 1];
+    int i0 = 0, i1 = t->ngrid - 1;
+    while (i1 - i0 > 1) {
+        int im = (i0 + i1) / 2;
+        if (t->log_n[im] <= ln) i0 = im; else i1 = im;
+    }
+    int j0 = 0, j1 = t->ngrid - 1;
+    while (j1 - j0 > 1) {
+        int jm = (j0 + j1) / 2;
+        if (t->log_p[jm] <= lp) j0 = jm; else j1 = jm;
+    }
+    double tx = (ln - t->log_n[i0]) / (t->log_n[i1] - t->log_n[i0]);
+    double ty = (lp - t->log_p[j0]) / (t->log_p[j1] - t->log_p[j0]);
+    int ng = t->ngrid;
+    double zp = ((1-tx)*(1-ty)*t->log_qp[i0*ng+j0]
+                 + tx*(1-ty)*t->log_qp[i1*ng+j0]
+                 + (1-tx)*ty*t->log_qp[i0*ng+j1]
+                 + tx*ty*t->log_qp[i1*ng+j1]);
+    double zn = ((1-tx)*(1-ty)*t->log_qn[i0*ng+j0]
+                 + tx*(1-ty)*t->log_qn[i1*ng+j0]
+                 + (1-tx)*ty*t->log_qn[i0*ng+j1]
+                 + tx*ty*t->log_qn[i1*ng+j1]);
+    if (!isfinite(zp)) zp = -300.0;
+    if (!isfinite(zn)) zn = -300.0;
+    if (zp < -300.0) zp = -300.0;
+    if (zp > 300.0) zp = 300.0;
+    if (zn < -300.0) zn = -300.0;
+    if (zn > 300.0) zn = 300.0;
+    double q = pow(10.0, zp) - pow(10.0, zn);
+    return isfinite(q) ? q : 0.0;
+}
+
 /* 单能级陷阱：返回复合率 R（cm^-3 s^-1）与电荷密度 Q（cm^-3，已除 q）。
  * Q 对 acceptor 为负（电子占据），对 donor 为正（空穴占据/空态）。
  * 占据与发射率按 Atlas 式（atlas_users1.pdf §3，Eq. 3-65…3-70）。 */
@@ -678,6 +737,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         double g = G ? G[i] : 0.0;
         if (D < 1e-300) D = 1e-300;
         int di = c->dos_idx ? c->dos_idx[i] : -1;
+        double Qdos = 0.0, dQdosdn = 0.0, dQdosdp = 0.0;
         if (c->dos && di >= 0 && di < c->n_dos) {
             double T = pvk2d_dos_T(c, i, n, p);
             double hn = fmax(fabs(n) * 1e-3, 1e-30);
@@ -687,6 +747,13 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             Rr = dnp * T;
             sn = p * T + dnp * Tn;
             sp = n * T + dnp * Tp;
+            Qdos = pvk2d_dos_q(c, i, n, p);
+            if (with_jac && Qdos != 0.0) {
+                double Qn = pvk2d_dos_q(c, i, n + hn, p);
+                double Qp = pvk2d_dos_q(c, i, n, p + hp);
+                dQdosdn = (Qn - Qdos) / hn;
+                dQdosdp = (Qp - Qdos) / hp;
+            }
         } else {
             Rr = dnp / D + c->brad[i] * dnp;
             sn = (p * D - dnp * c->taup[i]) / (D * D) + c->brad[i] * p;
@@ -721,16 +788,17 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
 
         if (!row_is_cons(c, 0, i)) {
             /* 离子电荷为常数项（剖面在 solve 内冻结），只进残差，不进雅可比。 */
-            double cterm = ni * Z - ni * Y + (c->Nd[i] - c->Na[i]) + Qtrap;
+            double cterm = ni * Z - ni * Y + (c->Nd[i] - c->Na[i])
+                           + Qtrap + Qdos;
             if (c->ion_enable && c->ion_c) cterm += c->ion_z * c->ion_c[i];
             R[i] = -q * cterm * c->vol[i];
             if (with_jac && !c->poisson_only) {
                 /* Poisson 预解时载流子列被 identity 约束（du=0），
                  * 这些耦合只会污染行缩放，直接略去。 */
                 jadd(c, i, N + i,
-                     (q * ni - q * dQdn * ni) * c->vol[i]);
+                     (q * ni - q * (dQdn + dQdosdn) * ni) * c->vol[i]);
                 jadd(c, i, 2 * N + i,
-                     (-q * ni - q * dQdp * ni) * c->vol[i]);
+                     (-q * ni - q * (dQdp + dQdosdp) * ni) * c->vol[i]);
             }
         }
         if (!row_is_cons(c, 1, i)) {
@@ -1477,6 +1545,18 @@ static int pvk2d_compute_equilibrium(pvk2d_ctx* c) {
                 double dQdn = (Qt1 - Qt0) / hn;
                 double dQdp = (Qt2 - Qt0) / hp;
                 dQdpsi = dQdn * (nn / Vt) - dQdp * (pp / Vt);
+            }
+            if (c->dos && c->dos_idx && c->dos_idx[kk] >= 0
+                    && c->dos_idx[kk] < c->n_dos) {
+                double Qd = pvk2d_dos_q(c, kk, nn, pp);
+                if (Qd != 0.0) {
+                    double hn = fmax(fabs(nn) * 1e-3, 1e-30);
+                    double hp = fmax(fabs(pp) * 1e-3, 1e-30);
+                    double Qdn = (pvk2d_dos_q(c, kk, nn + hn, pp) - Qd) / hn;
+                    double Qdp = (pvk2d_dos_q(c, kk, nn, pp + hp) - Qd) / hp;
+                    Qt += Qd;
+                    dQdpsi += Qdn * (nn / Vt) - Qdp * (pp / Vt);
+                }
             }
             double ct = pp - nn + (c->Nd[kk] - c->Na[kk]) + Qt;
             /* 平衡态沿第 0 列求解（与 Nd/Na 同口径）；离子电荷为常数项。 */
