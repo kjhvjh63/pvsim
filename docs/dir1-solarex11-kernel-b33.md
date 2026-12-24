@@ -3,7 +3,8 @@
 背景：solarex11 背接触 `contact name=anode workf=4.2 surf.rec` + `models … ust`；
 B32/ABI 9 已补 Schottky 表面势 + 热电子/热空穴 Robin 电流边界，但 Schottky-only
 光照时 p++ 耗尽层需空穴升至 ~1.6e11 才导通（Jacobian 病态、Newton 残差停 ~1e-5）。
-Atlas 官方 0.1 sun str 接触行 n=neq、p≈peq，光电流由 UST（Universal Schottky
+Atlas 官方 1 sun str（BEAM NORMALIZE：b1=0.1 W/cm²=1 sun；口径更正见平台设计稿 §10）
+接触行 n=neq、p/peq=1.075，光电流由 UST（Universal Schottky
 Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本版加入 G_T
 （opt-in，默认关）。
 
@@ -30,7 +31,7 @@ Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本
   - 局部电场 `E = −∇ψ`（V/cm；ψ 单位 V、x/y 单位 cm；内部节点中心差分、
     边界单边）；分支按外法向 `+y`（阳极位于网格底部，`E_n = E_y = −∂ψ/∂y`）：
     `E_n<0` → 空穴分支，否则电子分支（Atlas：每节点只对一种载流子生效）。
-  - **官方 str 校准（2026-12-24，solarex11_1e+020.str，0.1 sun、V=0）**：
+  - **官方 str 校准（2026-12-24，solarex11_1e+020.str，1 sun、V=0；口径更正 §10）**：
     - 能量参照：平台 ψ_plat=ψ_Atlas−u_off，Ec=−(ψ_plat+χ) eV；str 接触行
       Ec=0.03 / Ev=−1.05 / ψ_Atlas=0.5228 与平台 ψ_s=−4.2 完全一致；
     - 势垒形式取舍：str 剖面显示 p++ 耗尽区（y=199.998–199.999）E_y<0、
@@ -40,7 +41,10 @@ Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本
       矛盾），若用固定 φBp 则电流小 ~40×；
     - 有效质量标定：官方 str 剖面按本公式积分，m_tun_p=0.549（Si DOS 空穴
       质量）仅 0.08 mA/cm²、电子 0.191 在空穴分支不生效；反推使积分 =
-      41.05 mA/cm² 的 m_tun_p ≈ **0.21**（平台默认，见 docs §43）。
+      41.05 mA/cm² 的 m_tun_p ≈ **0.21**（平台默认，见 docs §43）。**口径更正
+      （阶段 3a，平台设计稿 §10）**：该反推是 1D 单列积分（未计 37.5/500 µm
+      接触宽占比）；2D 接触宽积分下 m=0.21 仅 12.3 mA/cm²，需 m≈0.16（E=−∇ψ）
+      或 ≈0.13（E=str v[7]）；0.21 暂保留，Phase 1 重标定。
 - **进方程**（`G_T` 为净复合率，log>0=漏汇；与内核 `q(g−Rr)` / `q(Rr−g)` 行同号）：
   只在 `ust_mask && ust_scale>0` 且非 `poisson_only` 时进入
   `pvk2d_assemble` 独立循环（默认路径/scale=0 整段不进入 → 旧路径逐位不变）：
@@ -64,8 +68,8 @@ Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本
   同 md5）；`test_smoke.exe` `ALL TESTS PASSED`。
 - 平台门禁 `scripts/solarex11_ust_gate.py`（ABI 10/CAP_UST；UST 掩码 99 节点
   9 行×11 列 y∈[199.9906,200]；暗 V=0 1 it、接触行 ψ=−4.2/n=neq/p=peq、
-  G_T≈0；0.1 sun 短路 n/neq=1、p/peq=1.233、I_anode=0.933·jgen；1 sun
-  Jsc=38.485；1e19/1e20 J-V FF 趋势 0.522→0.810）；平台 6 值结果见
+  G_T≈0；0.1 sun 短路（平台口径）n/neq=1、p/peq=1.233；1 sun 短路 Jsc=38.485、
+  p/peq=3.445（官方 1-sun str 1.075）；1e19/1e20 J-V FF 趋势 0.522→0.810）；平台 6 值结果见
   `docs/dir1-solarex11-ust-phase0-design.md` §8 与平台 docs §43。
 - 默认路径：`ust_mask=NULL` 或 `ust_scale=0` → 新循环不进入；新 DLL 与 B32
   ABI 9 DLL 在 solarex11 6e19 默认路径（equilibrium → V=0 → G×1e-3 →
