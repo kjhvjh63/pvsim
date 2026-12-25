@@ -115,3 +115,12 @@ vendor 同 md5，ABI 10）。m_tun_p 候选 0.16（2D 官方 1e20 str 积分重�
 （镜像网格 + 接触行零光生后 p/peq=1.066、EFp_s=−1.66 mV 对齐官方 1.075/−1.86 mV）；
 Voc/暗 J0 未变。详见平台 `docs/dir1-solarex11-ust-phase0-design.md` §12 与
 `docs/dir1-solarex11-ust-contact-phase0.md` §6。
+
+## 阶段 3d（2026-12-25）：无内核改动（ABI 10 不变）；iface_srv 配对观察
+
+阶段 3d（3c 设置下 V>0 暗电流缺口诊断）未改内核（md5 `596f0ca41d3419e827a6093e321b0e42`）。
+观察：B26 `pvk2d_assemble` 的 iface_srv 用 `den=(p+ni)/sp+(n+ni)/sn`，与 Atlas 手册 Eq 3-386
+的物理配对（p 型基区 U≈n·S.N）相反；官方 1e20 str 背面（x=242, n_s=1.483e12）按 S.N=1000 积分
+x>38.8 得 0.186 mA/cm² ≈ 官方 Jsc 损失 0.206 mA，与 S.N 配对的读法一致。平台层交换 (sn,sp)
+传入 what-if：暗 J0(n=1)@0.50 ×4.8（3.45e-12，仍差 4×、n=1.27）、1-sun Jsc 38.49→37.35（深区 n
+8.5× 官方）→ 单改配对不闭合，未入内核。详见平台 `docs/dir1-solarex11-ust-phase0-design.md` §13。
