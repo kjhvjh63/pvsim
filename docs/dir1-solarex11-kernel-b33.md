@@ -134,3 +134,9 @@ R=0.87/其余列 TMM Si/SiN(0.2µm)/air 背反射）与 `run_solarex11_jv_ust(sr
 kernel 现为 (p+ni)/sp+(n+ni)/sn，未改）。实测：aligned 光学 jgen 40.07、Jsc 37.31（变差）、深基 EFn/n
 基本不变；+srv 配对 Jsc 36.37、暗 J0 3.45e-12（n=1.27）、Voc≈0.64 → 均不闭合。详见平台
 `docs/dir1-solarex11-ust-phase0-design.md` §14。
+
+## 阶段 3f（2026-12-25）：无内核改动（ABI 10 不变）
+
+阶段 3f 仅平台 docs（`docs/dir1-solarex11-ust-optin-recommended.md` 定稿 + 设计稿 §15/§9）与探针
+（发射极掺杂核对一致；consrh NSRHN=5e16 无影响；analytic 发射极 EFp 改善但暗 J0 低 3×）→ 负结果，
+未改内核（md5 `596f0ca41d3419e827a6093e321b0e42`）。
