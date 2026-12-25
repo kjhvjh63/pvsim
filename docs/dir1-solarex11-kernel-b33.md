@@ -152,3 +152,9 @@ EFp 差主因 = 常数 μ vs ANALYTIC；内核既有 top_srv/surf Robin what-if 
 阶段 3h 平台新增 opt-in `run_solarex11_jv_ust(..., top_gen_zero=False)`（默认 False，默认逐位不变）+ 组合 what-if
 （srv 配对+analytic、+Robin top、top_gen_zero+analytic）均未过 Jsc/J0 阈值；top_gen_zero 证明顶行 G 只是记账
 （状态逐位一致，jgen 41.2566→39.5401）。内核未改（md5 `596f0ca41d3419e827a6093e321b0e42`）；门禁 ust/2d PASS。
+
+## 阶段 3i（2026-12-25）：封版轮，无内核改动（ABI 10 不变）
+
+阶段 3i 仅平台 docs/探针（1e19 str 对照：结劈裂与 1e20 一致 ±1 mV，389 mV 接触降落在背接触；平台 1e20 暗
+J0 分解：总 1.099e-12 = cath_p 7.14e-13（65%，×19.6→1.4e-11）+ rec_tot 3.50e-13 + rob 6.0e-14；19× 无
+deck 自洽机制）→ 封版。内核未改（md5 `596f0ca41d3419e827a6093e321b0e42`）。
