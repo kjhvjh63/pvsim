@@ -105,3 +105,13 @@ vendor 同 md5，ABI 10）。m_tun_p 候选 0.16（2D 官方 1e20 str 积分重�
 记录，平台默认保持 0.21（待 M2 阶段统一标定并重锁 ust_gate）。结论与数字见平台
 `docs/dir1-solarex11-ust-phase0-design.md` §11 与
 `docs/dir1-solarex11-ust-contact-phase0.md` §5。
+
+## 阶段 3c（2026-12-25）：无内核改动（ABI 10 不变）
+
+阶段 3c M2（镜像 Atlas 近接触 y 网格 + 接触界面行光生置零）全部在平台装配层实现
+（`back_rows` / `contact_gen_zero` opt-in，默认关），**内核源码与 DLL 未改**
+（md5 `596f0ca41d3419e827a6093e321b0e42`、ABI 10）。接触行诊断：UST `lg=log(1+p/Nv)`
+在 p/Nv≈1e-18 处双精度下溢为 0，接触节点光生滞留 → 平台接触行 EFp_s 偏低 24–32 mV
+（镜像网格 + 接触行零光生后 p/peq=1.066、EFp_s=−1.66 mV 对齐官方 1.075/−1.86 mV）；
+Voc/暗 J0 未变。详见平台 `docs/dir1-solarex11-ust-phase0-design.md` §12 与
+`docs/dir1-solarex11-ust-contact-phase0.md` §6。
