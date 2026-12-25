@@ -605,10 +605,12 @@ class SweepSpec:
         if self.bc_type not in ("OHMIC", "SCHOTTKY"):
             notes.append(f"SweepSpec.bc_type='{self.bc_type}' must be OHMIC or SCHOTTKY")
         if self.bc_type == "SCHOTTKY":
-            if self.work_fn_anode < 3.0 or self.work_fn_anode > 6.0:
-                notes.append(f"SweepSpec.work_fn_anode={self.work_fn_anode} out of typical [3,6] eV")
-            if self.work_fn_cathode < 3.0 or self.work_fn_cathode > 6.0:
-                notes.append(f"SweepSpec.work_fn_cathode={self.work_fn_cathode} out of typical [3,6] eV")
+            # 0.5–6.5 eV：有机/低功函数接触（如 solarex07 的 1.0/2.34 eV）
+            # 物理合法，旧的 [3,6] 会把它们误判成 fatal。
+            if self.work_fn_anode < 0.5 or self.work_fn_anode > 6.5:
+                notes.append(f"SweepSpec.work_fn_anode={self.work_fn_anode} out of typical [0.5,6.5] eV")
+            if self.work_fn_cathode < 0.5 or self.work_fn_cathode > 6.5:
+                notes.append(f"SweepSpec.work_fn_cathode={self.work_fn_cathode} out of typical [0.5,6.5] eV")
         notes.extend(self.solver_opts.validate())
         return notes
 

@@ -17,7 +17,7 @@ from typing import Optional, Union
 from . import structs as st
 
 
-PVK_ABI_VERSION = 8  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
+PVK_ABI_VERSION = 9  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
 ERROR_CODES = {
     0: "PVK_OK",
     1: "PVK_EINVAL",
@@ -227,6 +227,24 @@ def bind_signatures(lib: ct.CDLL) -> None:
     if _ionstep is not None:
         _ionstep.argtypes = [ct.c_void_p, ct.c_double]
         _ionstep.restype = ct.c_int
+
+    # ABI 9（B35）：有机太阳电池模型（opt-in，旧 DLL 可以没有）
+    try:
+        _org = lib.pvk_set_organic
+    except AttributeError:
+        _org = None
+    if _org is not None:
+        _org.argtypes = [ct.c_void_p, ct.c_int, ct.c_int,
+                         ct.c_double, ct.c_double, ct.c_double,
+                         ct.c_double, ct.c_double, ct.c_double]
+        _org.restype = ct.c_int
+    try:
+        _orggen = lib.pvk_set_organic_gen
+    except AttributeError:
+        _orggen = None
+    if _orggen is not None:
+        _orggen.argtypes = [ct.c_void_p, ct.c_int, ct.c_double]
+        _orggen.restype = ct.c_int
 
     # ── mesh.h ─────────────────────────────────────────────────────────
     lib.pvk_build_mesh.argtypes  = [ct.c_void_p, ct.POINTER(st.Device)]
@@ -478,6 +496,29 @@ class PvkLib:
             raise RuntimeError("libpvk 不含 pvk_set_rescue，需重新构建内核")
         rc = fn(ctx, int(mode))
         self._check(ctx, rc, "set_rescue")
+
+    # ── 有机太阳电池（ABI 9 / B35，opt-in） ──────────────────────
+    def set_organic(self, ctx: int, layer: int, flags: int,
+                    a_singlet_nm: float, s_binding_eV: float,
+                    knrs_s: float, taus_s: float,
+                    qe_exciton: float, rst_exciton: float) -> None:
+        """配置有机层参数：layer 0-based 或 -1=全部非接触层，
+        flags=PVK_ORG_LANGEVIN|PVK_ORG_SINGLET|PVK_ORG_S_DISSOC。"""
+        fn = getattr(self._lib, "pvk_set_organic", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_organic，需重新构建内核")
+        rc = fn(ctx, int(layer), int(flags), float(a_singlet_nm),
+                float(s_binding_eV), float(knrs_s), float(taus_s),
+                float(qe_exciton), float(rst_exciton))
+        self._check(ctx, rc, "set_organic")
+
+    def set_organic_gen(self, ctx: int, layer: int, G_cm3s: float) -> None:
+        """常数光生率 G_ph（cm⁻³ s⁻¹）覆写该层 optics 产生率。"""
+        fn = getattr(self._lib, "pvk_set_organic_gen", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_organic_gen，需重新构建内核")
+        rc = fn(ctx, int(layer), float(G_cm3s))
+        self._check(ctx, rc, "set_organic_gen")
 
     # ── 可动离子迁移（ABI 7） ─────────────────────────────────────
     def set_ion_migration(self, ctx: int, layer: int, z: float,

@@ -351,6 +351,77 @@ PVK_API int pvk_set_rescue(pvk_ctx* ctx, int mode) {
     return PVK_OK;
 }
 
+/* ABI 9（B35）：有机太阳电池模型（opt-in；见 pvk.h 注释）。 */
+static int organic_clear_warm(pvk_ctx* ctx) {
+    ctx->have_solution = 0;
+    ctx->last_J = 0.0;
+    return PVK_OK;
+}
+
+PVK_API int pvk_set_organic(pvk_ctx* ctx, int layer, int flags,
+                            double a_singlet_nm, double s_binding_eV,
+                            double knrs_s, double taus_s,
+                            double qe_exciton, double rst_exciton) {
+    if (!ctx) return PVK_EINVAL;
+    if (layer < -1) return PVK_EINVAL;
+    int known = PVK_ORG_LANGEVIN | PVK_ORG_SINGLET | PVK_ORG_S_DISSOC;
+    if (flags & ~known) return PVK_EINVAL;
+    if (!isfinite(a_singlet_nm) || a_singlet_nm <= 0.0 ||
+        !isfinite(s_binding_eV) || s_binding_eV < 0.0 ||
+        !isfinite(knrs_s) || knrs_s < 0.0 ||
+        !isfinite(taus_s) || taus_s <= 0.0 ||
+        !isfinite(qe_exciton) || qe_exciton < 0.0 || qe_exciton > 1.0 ||
+        !isfinite(rst_exciton) || rst_exciton < 0.0 || rst_exciton > 1.0) {
+        pvk__set_error(ctx, PVK_EINVAL, "set_organic: invalid parameter");
+        return PVK_EINVAL;
+    }
+    int k = -1;
+    for (int i = 0; i < ctx->organic_n; i++)
+        if (ctx->organic[i].layer == layer) { k = i; break; }
+    if (k < 0) {
+        if (ctx->organic_n >= PVK_ORG_MAX) {
+            pvk__set_error(ctx, PVK_EINVAL, "set_organic: too many layer entries");
+            return PVK_EINVAL;
+        }
+        k = ctx->organic_n++;
+    }
+    pvk_organic_cfg* c = &ctx->organic[k];
+    c->layer = layer;
+    c->flags = flags;
+    c->a_singlet_nm = a_singlet_nm;
+    c->s_binding_eV = s_binding_eV;
+    c->knrs_s = knrs_s;
+    c->taus_s = taus_s;
+    c->qe_exciton = qe_exciton;
+    c->rst_exciton = rst_exciton;
+    ctx->organic_enable = (ctx->organic_n > 0) ? 1 : 0;
+    return organic_clear_warm(ctx);
+}
+
+PVK_API int pvk_set_organic_gen(pvk_ctx* ctx, int layer, double G_cm3s) {
+    if (!ctx) return PVK_EINVAL;
+    if (layer < -1) return PVK_EINVAL;
+    if (!isfinite(G_cm3s) || G_cm3s < 0.0) {
+        pvk__set_error(ctx, PVK_EINVAL, "set_organic_gen: invalid G");
+        return PVK_EINVAL;
+    }
+    int k = -1;
+    for (int i = 0; i < ctx->organic_gen_n; i++)
+        if (ctx->organic_gen[i].layer == layer) { k = i; break; }
+    if (k < 0) {
+        if (ctx->organic_gen_n >= PVK_ORG_MAX) {
+            pvk__set_error(ctx, PVK_EINVAL,
+                           "set_organic_gen: too many layer entries");
+            return PVK_EINVAL;
+        }
+        k = ctx->organic_gen_n++;
+    }
+    ctx->organic_gen[k].layer = layer;
+    ctx->organic_gen[k].G_cm3s = G_cm3s;
+    ctx->organic_gen_enable = (ctx->organic_gen_n > 0) ? 1 : 0;
+    return organic_clear_warm(ctx);
+}
+
 /* B24：逐节点掺杂剖面（opt-in，ABI 7 加法符号；见 pvk.h 注释）。 */
 void pvk__doping_profile_reset(pvk_ctx* ctx) {
     if (!ctx) return;

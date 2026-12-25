@@ -22,8 +22,10 @@ extern "C" {
 /* ABI contract.  Bump when any public struct or function sig
  * changes.  Internal-only (pvk_internal.h) changes DO NOT bump.
  * ABI 8：pvk_layer 末尾追加 defect_log_qp/defect_log_qn（缺陷 DOS 稳态
- * 俘获电荷表，opt-in，NULL=关闭）。pvk2d 的 PVK2D_ABI_VERSION 不变（仍 7）。 */
-#define PVK_ABI_VERSION 8
+ * 俘获电荷表，opt-in，NULL=关闭）。pvk2d 的 PVK2D_ABI_VERSION 不变（仍 7）。
+ * ABI 9（B35）：新增 pvk_set_organic / pvk_set_organic_gen（有机太阳电池
+ * 模型，opt-in，纯加法；公共结构体布局不变）。 */
+#define PVK_ABI_VERSION 9
 
 /* ------------------------------------------------------------ */
 /* PVK_API — DLL export/import decorator (Windows) or no-op (POSIX).
@@ -166,6 +168,33 @@ PVK_API int pvk_set_contact_mode(pvk_ctx* ctx, int mode);
  *      第二次沿用内核留下的 seed 暖启动状态）。
  * 最终接受的解始终在目标 contact_mode 下收敛。关闭时逐位走旧路径。 */
 PVK_API int pvk_set_rescue(pvk_ctx* ctx, int mode);
+
+/* ---------------- ABI 9（B35）：有机太阳电池模型（opt-in） ----------------
+ * 单层/多层 BHJ 有机模型（Atlas solarex07 口径）：
+ *   R_L    = γ (n p − ni²),  γ = q(μn + μp) / ε
+ *   k_diss(F) = 3γ/(4π a³) · exp(−E_b/kT) · I1(2√(2b))/√(2b),
+ *               b = |F|·r_c/(2Vt),  r_c = q/(4π ε kT)
+ *   P(F)   = k_diss / (k_diss + knrs + 1/taus)
+ *   G_eff  = [(1−qe) + qe·P] · G_ph,  R_eff = (1 − rst·P) · R_L
+ * 场强 F 由节点 ψ 邻居求（residual/local 每次重算，含 ∂P/∂ψ）。
+ * 不调用时 ctx 全零，默认路径逐位不变。 */
+#define PVK_ORG_LANGEVIN 1
+#define PVK_ORG_SINGLET  2
+#define PVK_ORG_S_DISSOC 4
+
+/* 配置某层（0-based）或 layer=-1 全部非接触层的有机参数；同层重复调用
+ * 覆盖。a_singlet_nm 为单重态半径（nm），s_binding_eV 为束缚能（eV），
+ * knrs_s / taus_s 为单位 s⁻¹ / s，qe_exciton / rst_exciton 为 [0,1]。
+ * 修改会清空 warm-start。 */
+PVK_API int pvk_set_organic(pvk_ctx* ctx, int layer, int flags,
+                            double a_singlet_nm, double s_binding_eV,
+                            double knrs_s, double taus_s,
+                            double qe_exciton, double rst_exciton);
+
+/* 常数光生率 G_ph（cm⁻³ s⁻¹）覆写该层（0-based 或 -1=全部非接触层）的
+ * 光学产生率（跳过 pvk_optics_compute，同时写入 G_OPT 场）。
+ * 修改会清空 warm-start。 */
+PVK_API int pvk_set_organic_gen(pvk_ctx* ctx, int layer, double G_cm3s);
 
 /* ---------------- ABI 7：可动离子迁移（卤素空位等） ----------------
  * 连续介质模型：单一可动离子种类，只在 layer 内可动（层外强制 0），
