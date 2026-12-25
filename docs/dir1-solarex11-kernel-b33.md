@@ -146,3 +146,9 @@ kernel 现为 (p+ni)/sp+(n+ni)/sn，未改）。实测：aligned 光学 jgen 40.
 阶段 3g 仅平台 docs/探针（前表面 + 阴极边界对照：顶行 ohmic Dirichlet 与官方一致、`s.x` SRV 在电极处不生效、
 EFp 差主因 = 常数 μ vs ANALYTIC；内核既有 top_srv/surf Robin what-if 收敛但不闭合 J0）→ 负结果，未改内核
 （md5 `596f0ca41d3419e827a6093e321b0e42`）。
+
+## 阶段 3h（2026-12-25）：无内核改动（ABI 10 不变）
+
+阶段 3h 平台新增 opt-in `run_solarex11_jv_ust(..., top_gen_zero=False)`（默认 False，默认逐位不变）+ 组合 what-if
+（srv 配对+analytic、+Robin top、top_gen_zero+analytic）均未过 Jsc/J0 阈值；top_gen_zero 证明顶行 G 只是记账
+（状态逐位一致，jgen 41.2566→39.5401）。内核未改（md5 `596f0ca41d3419e827a6093e321b0e42`）；门禁 ust/2d PASS。
