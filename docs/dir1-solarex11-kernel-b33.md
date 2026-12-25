@@ -101,6 +101,7 @@ Tunneling，Atlas 手册 §3.5.3 Eq 3-185/187）局域隧穿率 G_T 承担。本
 阶段 3b（M1 热电子 + UST 注入原型）三个 opt-in 变体（平台 `thermionic` 参数、
 peq 参考体侧反推、UST 掩码内切）均未达阈值，且全部在平台/装配层实现，**内核源码与
 DLL 未改**（`csrc/build-b33/libpvk.dll` md5 `596f0ca41d3419e827a6093e321b0e42`、
-vendor 同 md5，ABI 10）。m_tun_p 平台默认 0.21→0.16（2D 官方 1e20 str 积分重标，
-属平台参数）。结论与数字见平台 `docs/dir1-solarex11-ust-phase0-design.md` §11 与
+vendor 同 md5，ABI 10）。m_tun_p 候选 0.16（2D 官方 1e20 str 积分重标，属平台参数）仅作
+记录，平台默认保持 0.21（待 M2 阶段统一标定并重锁 ust_gate）。结论与数字见平台
+`docs/dir1-solarex11-ust-phase0-design.md` §11 与
 `docs/dir1-solarex11-ust-contact-phase0.md` §5。
