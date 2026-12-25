@@ -158,3 +158,8 @@ EFp 差主因 = 常数 μ vs ANALYTIC；内核既有 top_srv/surf Robin what-if 
 阶段 3i 仅平台 docs/探针（1e19 str 对照：结劈裂与 1e20 一致 ±1 mV，389 mV 接触降落在背接触；平台 1e20 暗
 J0 分解：总 1.099e-12 = cath_p 7.14e-13（65%，×19.6→1.4e-11）+ rec_tot 3.50e-13 + rob 6.0e-14；19× 无
 deck 自洽机制）→ 封版。内核未改（md5 `596f0ca41d3419e827a6093e321b0e42`）。
+
+## 阶段 3j（2026-12-25）：UST-best 入口 + 门禁，无内核改动（ABI 10 不变）
+
+阶段 3j 平台新增 opt-in 入口 `UST_BEST_BACK_ROWS` / `UST_BEST_KWARGS` / `run_solarex11_jv_ust_best`
+（默认参数不变）与独立小门禁 `scripts/solarex11_ust_best_gate.py`；内核未改（md5 `596f0ca41d3419e827a6093e321b0e42`）。
