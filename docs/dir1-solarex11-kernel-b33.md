@@ -140,3 +140,9 @@ kernel 现为 (p+ni)/sp+(n+ni)/sn，未改）。实测：aligned 光学 jgen 40.
 阶段 3f 仅平台 docs（`docs/dir1-solarex11-ust-optin-recommended.md` 定稿 + 设计稿 §15/§9）与探针
 （发射极掺杂核对一致；consrh NSRHN=5e16 无影响；analytic 发射极 EFp 改善但暗 J0 低 3×）→ 负结果，
 未改内核（md5 `596f0ca41d3419e827a6093e321b0e42`）。
+
+## 阶段 3g（2026-12-25）：无内核改动（ABI 10 不变）
+
+阶段 3g 仅平台 docs/探针（前表面 + 阴极边界对照：顶行 ohmic Dirichlet 与官方一致、`s.x` SRV 在电极处不生效、
+EFp 差主因 = 常数 μ vs ANALYTIC；内核既有 top_srv/surf Robin what-if 收敛但不闭合 J0）→ 负结果，未改内核
+（md5 `596f0ca41d3419e827a6093e321b0e42`）。
