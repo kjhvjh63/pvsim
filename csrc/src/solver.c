@@ -201,6 +201,15 @@ typedef struct {
     int     bgn_enable;
     int n_layers;              /* 层数（dos 数组长度） */
     pvk_dos_table* dos;        /* [n_layers]，NULL 表示该层无表 */
+    /* ABI 9（B35）：有机层（opt-in）。organic_any=0 时以下指针为 NULL，
+     * 所有有机分支不进入（默认路径逐位不变）。 */
+    int     organic_any;
+    unsigned char* org_flags;  /* [n] PVK_ORG_* 位或；0=非有机节点 */
+    double* org_gamma;         /* [n] Langevin γ = q(μn+μp)/ε */
+    double* org_kd0;           /* [n] 零场解离率 3γ/(4πa³)·exp(-Eb/kT) */
+    double* org_kf;            /* [n] knrs + 1/taus */
+    double* org_qe;
+    double* org_rst;
 } pvk_model;
 
 /* ─────────────────────────────────────────────────────────────────────
@@ -702,6 +711,84 @@ static double recomb_rate(const pvk_model* m, int i, double n, double p) {
     return rbase;
 }
 
+/* ─────────────────────────────────────────────────────────────────────
+ * ABI 9（B35）：有机太阳电池（opt-in）
+ *
+ * 单重态局域代数（lds=0）：P(F) = k_diss/(k_diss + knrs + 1/taus)，
+ *   k_diss(F) = 3γ/(4πa³)·exp(-Eb/kT)·I1(2√(2b))/√(2b)，b=|F|·r_c/(2Vt)。
+ * I1(2√(2b))/√(2b) 用级数 Σ (2b)^m/(m!(m+1)!) 求（b 大时用渐近式）。
+ * 未启用有机参数时 organic_any=0，以下函数不被调用，默认路径逐位不变。
+ * ───────────────────────────────────────────────────────────────────── */
+#define PVK_PI_D 3.14159265358979323846
+
+static double organic_onsager_b(double b) {
+    if (!(b > 0.0)) return 1.0;
+    if (b > 1.0e4) {
+        double z = 2.0 * sqrt(2.0 * b);
+        double i1 = exp(z) / sqrt(2.0 * PVK_PI_D * z) * (1.0 - 3.0 / (8.0 * z));
+        return i1 / sqrt(2.0 * b);
+    }
+    double term = 1.0;
+    double sum = term;
+    for (int m = 0; m < 300; m++) {
+        term *= 2.0 * b / (double)((m + 1) * (m + 2));
+        sum += term;
+        if (term <= 1e-16 * sum) break;
+    }
+    return sum;
+}
+
+/* 节点 i 的场强（V/cm，中心差分；端点单边）→ 解离概率 P(F)。 */
+static double organic_P(const pvk_model* m, int i, const double* u) {
+    int n = m->n;
+    double Vt = m->Vt;
+    double F;
+    if (i <= 0) F = fabs((u[1] - u[0]) * Vt / (m->x[1] - m->x[0]));
+    else if (i >= n - 1)
+        F = fabs((u[n-1] - u[n-2]) * Vt / (m->x[n-1] - m->x[n-2]));
+    else
+        F = fabs((u[i+1] - u[i-1]) * Vt / (m->x[i+1] - m->x[i-1]));
+    double rc = PVK_Q_C / (4.0 * PVK_PI_D * m->eps[i] * Vt);
+    double b = F * rc / (2.0 * Vt);
+    if (!(b > 0.0)) b = 0.0;
+    double kd = m->org_kd0[i] * organic_onsager_b(b);
+    double den = kd + m->org_kf[i];
+    double P = (den > 0.0) ? kd / den : 1.0;
+    if (!isfinite(P)) P = (kd > 0.0) ? 1.0 : 0.0;
+    if (P < 0.0) P = 0.0;
+    if (P > 1.0) P = 1.0;
+    return P;
+}
+
+/* 自由载流子有效产生因子：[(1−qe)+qe·P]（SINGLET 未开时 1）。 */
+static double organic_gfac(const pvk_model* m, int i, double P) {
+    int fl = m->org_flags[i];
+    if (!(fl & PVK_ORG_SINGLET)) return 1.0;
+    double qe = m->org_qe[i];
+    if (fl & PVK_ORG_S_DISSOC) return (1.0 - qe) + qe * P;
+    return 1.0 - qe;
+}
+
+/* 有机节点净复合：R_eff=(1−rst·P)·γ(np−ni²)（Langevin），
+ * 未开 LANGEVIN 时退化为对原 recomb_rate 乘 (1−rst·P)。 */
+static double organic_rnet(const pvk_model* m, int i, double n, double p,
+                           double P, double rbase) {
+    int fl = m->org_flags[i];
+    double rl;
+    if (fl & PVK_ORG_LANGEVIN) {
+        double np = n * p;
+        if (!isfinite(np)) np = 1e300;
+        rl = m->org_gamma[i] * (np - m->ni[i] * m->ni[i]);
+        if (!isfinite(rl)) rl = 0.0;
+    } else {
+        rl = rbase;
+    }
+    double rf = (fl & PVK_ORG_S_DISSOC) ? (1.0 - m->org_rst[i] * P) : 1.0;
+    double r = rf * rl;
+    if (!isfinite(r)) r = 0.0;
+    return r;
+}
+
 static double residual(const pvk_model* m, const double* u, double* r,
                        double* nbuf, double* pbuf, double* rnet,
                        double* rel_out, double* hidden_out) {
@@ -717,6 +804,12 @@ static double residual(const pvk_model* m, const double* u, double* r,
     for (int i = 0; i < n; i++) {
         rnet[i] = recomb_rate(m, i, nbuf[i], pbuf[i]);
         if (!isfinite(rnet[i])) rnet[i] = 0.0;
+        if (m->organic_any && m->org_flags && m->org_flags[i]) {
+            int fl = m->org_flags[i];
+            double P = (fl & (PVK_ORG_SINGLET | PVK_ORG_S_DISSOC))
+                       ? organic_P(m, i, u) : 0.0;
+            rnet[i] = organic_rnet(m, i, nbuf[i], pbuf[i], P, rnet[i]);
+        }
     }
 
     double rmax = 0.0;
@@ -867,6 +960,12 @@ static double residual(const pvk_model* m, const double* u, double* r,
         double jnR = edge_flux_n(m, i, nbuf[i], nbuf[i+1], dnR, m->mun[i+1]);
         double jnL = edge_flux_n(m, i - 1, nbuf[i-1], nbuf[i], dnL, m->mun[i]);
         double src = rnet[i] - m->G[i];
+        if (m->organic_any && m->org_flags && m->org_flags[i]) {
+            int fl = m->org_flags[i];
+            double P = (fl & (PVK_ORG_SINGLET | PVK_ORG_S_DISSOC))
+                       ? organic_P(m, i, u) : 0.0;
+            src = rnet[i] - organic_gfac(m, i, P) * m->G[i];
+        }
         if (i == m->iface_sheet_node && m->iface_trap_enable &&
             m->iface_trap_mode != 2) {
             int sn = iface_trap_node(m, i);
@@ -1147,6 +1246,13 @@ static void residual_local(const pvk_model* m, const double* u, int i,
     double jpR = edge_flux_p(m, i, pbuf[i], pbuf[i+1], dpR, m->mup[i+1]);
     double jpL = edge_flux_p(m, i - 1, pbuf[i-1], pbuf[i], dpL, m->mup[i]);
     double src = rnet[i] - m->G[i];
+    if (m->organic_any && m->org_flags && m->org_flags[i]) {
+        int fl = m->org_flags[i];
+        double P = (fl & (PVK_ORG_SINGLET | PVK_ORG_S_DISSOC))
+                   ? organic_P(m, i, u) : 0.0;
+        src = organic_rnet(m, i, nbuf[i], pbuf[i], P, rnet[i])
+              - organic_gfac(m, i, P) * m->G[i];
+    }
     if (i == m->iface_sheet_node && m->iface_trap_enable &&
         m->iface_trap_mode != 2) {
         int sn = iface_trap_node(m, i);
@@ -1388,6 +1494,12 @@ static void model_free(pvk_model* m) {
     pvk__free(m->bc);
     pvk__free(m->cpl);
     pvk__free(m->cpl_maj);
+    pvk__free(m->org_flags);
+    pvk__free(m->org_gamma);
+    pvk__free(m->org_kd0);
+    pvk__free(m->org_kf);
+    pvk__free(m->org_qe);
+    pvk__free(m->org_rst);
     if (m->dos) {
         for (int k = 0; k < m->n_layers; k++) {
             pvk__free(m->dos[k].log_n);
@@ -1697,6 +1809,22 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
     memset(m->cpl_maj, 0, sizeof(unsigned char) * (size_t)n);
     m->cpl_frozen = 0;
 
+    /* ABI 9（B35）：有机层逐节点数组（仅启用时分配，默认全 NULL）。 */
+    if (ctx->organic_enable && ctx->organic_n > 0) {
+        size_t dn_o = sizeof(double) * (size_t)n;
+        m->org_flags = (unsigned char*)pvk__malloc((size_t)n);
+        m->org_gamma = (double*)pvk__malloc(dn_o);
+        m->org_kd0   = (double*)pvk__malloc(dn_o);
+        m->org_kf    = (double*)pvk__malloc(dn_o);
+        m->org_qe    = (double*)pvk__malloc(dn_o);
+        m->org_rst   = (double*)pvk__malloc(dn_o);
+        if (!m->org_flags || !m->org_gamma || !m->org_kd0 ||
+            !m->org_kf || !m->org_qe || !m->org_rst) {
+            model_free(m);
+            return PVK_EMEM;
+        }
+    }
+
     /* DOS 表：逐层深拷贝（Python 侧生命周期不依赖）。 */
     m->n_layers = dev->n_layers > 0 ? dev->n_layers : 0;
     if (m->n_layers > 0) {
@@ -1821,6 +1949,34 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         m->egs[i]  = eg_i / Vt;
         m->G[i]    = gopt ? fmax(gopt[i], 0.0) : 0.0;
 
+        /* ABI 9（B35）：按 node_layer 匹配有机配置（layer=li 或 -1 非接触层，
+         * 后者靠后覆盖前者）。未启用时 org_flags 为 NULL，不进此分支。 */
+        if (m->org_flags) {
+            const pvk_organic_cfg* oc = NULL;
+            for (int k = 0; k < ctx->organic_n; k++) {
+                const pvk_organic_cfg* c = &ctx->organic[k];
+                if (c->layer == li ||
+                    (c->layer == -1 && !dev->layers[li].is_contact))
+                    oc = c;
+            }
+            if (oc && oc->flags) {
+                double eps_i = m->eps[i];
+                double gamma = PVK_Q_C * (m->mun[i] + m->mup[i]) / eps_i;
+                double a_cm = oc->a_singlet_nm * 1e-7;
+                double kd0 = 3.0 * gamma /
+                             (4.0 * PVK_PI_D * a_cm * a_cm * a_cm) *
+                             exp(-oc->s_binding_eV / Vt);
+                m->org_flags[i] = (unsigned char)oc->flags;
+                m->org_gamma[i] = gamma;
+                m->org_kd0[i] = kd0;
+                m->org_kf[i] = oc->knrs_s +
+                               (oc->taus_s > 0.0 ? 1.0 / oc->taus_s : 0.0);
+                m->org_qe[i] = oc->qe_exciton;
+                m->org_rst[i] = oc->rst_exciton;
+                m->organic_any = 1;
+            }
+        }
+
         /* 电极层（is_contact 且 is_gen=0，如 FTO/Au）当作理想电极处理：
          * 整层钉在电极电位上，不参与有限载流子的漂移扩散求解。否则少数
          * 载流子会掉到 1e-40 以下，连续性方程在数值上退化成零方程。
@@ -1939,12 +2095,16 @@ static int model_init(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         /* 端点若是半导体（裸 p-n 结），最内侧的钉扎节点（由下面“首个自由
          * 节点提升为边界”得到）就是有限 SRV 的施加位置；金属电极 deck
          * 的 srv 恒为 0，不受影响。 */
+        /* ABI 9（B35）：有机节点不提升——单层有机 deck 的端点本身就是
+         * Schottky Dirichlet 接触，提升会额外钉死 1 和 n-2（缩短 1–2 网格）。 */
         if (first_free > 0 &&
             first_free + 1 < n && !m->bc[first_free + 1] &&
+            !(m->org_flags && m->org_flags[first_free]) &&
             m->node_layer[first_free + 1] == m->node_layer[first_free])
             m->bc[first_free] = m->bc[first_free - 1];
         if (last_free >= 0 && last_free < n - 1 &&
             last_free - 1 >= 0 && !m->bc[last_free - 1] &&
+            !(m->org_flags && m->org_flags[last_free]) &&
             m->node_layer[last_free - 1] == m->node_layer[last_free])
             m->bc[last_free] = m->bc[last_free + 1];
     }
@@ -2879,6 +3039,9 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
     if (i < n) {
         int lay = m->node_layer[i];
         for (; i < n && !m->bc[i] && m->node_layer[i] == lay; i++) {
+            /* ABI 9（B35）：有机节点不走 cpl 选择性接触（接触由 bc_type=1
+             * 的 Schottky Dirichlet 边界承担，主体保留完整漂移扩散）。 */
+            if (m->org_flags && m->org_flags[i]) break;
             double nn, pp, thr;
             eq_dens(m, i, u[i], &nn, &pp);
             thr = 1e3 * (m->ni[i] > 1.0 ? m->ni[i] : 1.0);
@@ -2894,6 +3057,7 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
     if (j >= 0) {
         int lay = m->node_layer[j];
         for (; j >= 0 && !m->bc[j] && m->node_layer[j] == lay; j--) {
+            if (m->org_flags && m->org_flags[j]) break;
             double nn, pp, thr;
             eq_dens(m, j, u[j], &nn, &pp);
             thr = 1e3 * (m->ni[j] > 1.0 ? m->ni[j] : 1.0);
@@ -3056,6 +3220,32 @@ static void initial_guess(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         node_dens(m, i, u, &n0, &p0);
         double np0 = n0 * p0;
         if (!(np0 > 0.0) || !isfinite(np0)) continue;
+        /* ABI 9（B35）：有机节点按 Langevin/单重态平衡 np 定初值，且
+         * n/p 对称抬升（本征层平衡态 n=p=ni，只抬少子会得到 1e22/1e8
+         * 的极端失衡，V=0 冷启动首步线搜索必败）。 */
+        if (m->organic_any && m->org_flags && m->org_flags[i]) {
+            int fl = m->org_flags[i];
+            double P0 = (fl & (PVK_ORG_SINGLET | PVK_ORG_S_DISSOC))
+                        ? organic_P(m, i, u) : 0.0;
+            double gf = organic_gfac(m, i, P0);
+            double rf = (fl & PVK_ORG_S_DISSOC)
+                        ? (1.0 - m->org_rst[i] * P0) : 1.0;
+            double rate = (fl & PVK_ORG_LANGEVIN)
+                          ? m->org_gamma[i] * rf
+                          : (1.0 / (1.0 / m->taun[i] + 1.0 / m->taup[i]));
+            double np_t;
+            if (rate > 1e-300 && isfinite(rate))
+                np_t = ni * ni + gf * m->G[i] / rate;
+            else
+                np_t = np0;
+            if (!isfinite(np_t) || np_t < np0) np_t = np0;
+            double d = 0.5 * log(np_t / np0);
+            if (!isfinite(d) || d < 0.0) continue;
+            if (d > 60.0) d = 60.0;
+            u[n + i]   += d;
+            u[2*n + i] -= d;
+            continue;
+        }
         double tau = 1.0 / (1.0 / m->taun[i] + 1.0 / m->taup[i]);
         /* 辐射复合与 SRH 并联：np-ni² = G·τ/(1+B·τ)。漏掉 B·τ 会把初值
          * 的目标 np 抬得过高（劈裂偏大），亮态首步残差反而变大。 */
@@ -3347,8 +3537,29 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
     pvk__cache_inputs(ctx, dev, opt, bias);
 
     /* 光学：只在 device/optics 变化时重算（141 点扫描里省 0.6~1.1 s，
-     * 201 节点时这一项占端到端 16%）。intensity=0 时 G 全零。 */
-    if (opt->n_wl > 0 && opt->wl_nm && opt->flux) {
+     * 201 节点时这一项占端到端 16%）。intensity=0 时 G 全零。
+     * ABI 9（B35）：organic_gen 生效时跳过 optics，直接用常数 G 填 G_OPT。 */
+    if (ctx->organic_gen_enable && ctx->organic_gen_n > 0) {
+        int nn = ctx->mesh.n_node;
+        if (!ctx->state.fields[PVK_FIELD_G_OPT]) {
+            int rc = pvk__ensure_field_buf(ctx, PVK_FIELD_G_OPT);
+            if (rc != PVK_OK) return rc;
+        }
+        double* g = ctx->state.fields[PVK_FIELD_G_OPT];
+        memset(g, 0, sizeof(double) * (size_t)nn);
+        for (int k = 0; k < ctx->organic_gen_n; k++) {
+            int layer = ctx->organic_gen[k].layer;
+            double Gv = ctx->organic_gen[k].G_cm3s;
+            for (int i = 0; i < nn; i++) {
+                int li = ctx->mesh.node_layer ? ctx->mesh.node_layer[i] : 0;
+                if (li < 0 || li >= dev->n_layers) continue;
+                if (layer == li ||
+                    (layer == -1 && !dev->layers[li].is_contact))
+                    g[i] = Gv;
+            }
+        }
+        ctx->optics_valid = 1;
+    } else if (opt->n_wl > 0 && opt->wl_nm && opt->flux) {
         if (optics_dirty) {
             int rc = pvk_optics_compute(ctx, dev, opt, NULL, NULL);
             if (rc != PVK_OK) return rc;

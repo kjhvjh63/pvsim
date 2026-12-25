@@ -39,6 +39,24 @@ typedef struct {
     pvk_solve_info info;
 } pvk_state;
 
+/* ABI 9（B35）：有机太阳电池模型配置（按层，opt-in）。 */
+#define PVK_ORG_MAX 16
+typedef struct {
+    int           layer;          /* 0-based，或 -1 = 全部非接触层 */
+    int           flags;          /* PVK_ORG_* 位或 */
+    double        a_singlet_nm;
+    double        s_binding_eV;
+    double        knrs_s;
+    double        taus_s;
+    double        qe_exciton;
+    double        rst_exciton;
+} pvk_organic_cfg;
+
+typedef struct {
+    int           layer;
+    double        G_cm3s;
+} pvk_organic_gen_cfg;
+
 /* Opaque ctx — 把外部传入的 device/optics/bias 全部存一份（不持有其原始内存）。 */
 struct pvk_ctx {
     /* ── lifecycle ─────────────────────────────────────────── */
@@ -133,6 +151,17 @@ struct pvk_ctx {
      * 存上一份掩码用来识别这些节点并改从相邻自由节点取值。 */
     unsigned char* cpl_prev;
     int            cpl_prev_n;
+
+    /* ── ABI 9（B35）：有机太阳电池（opt-in） ──
+     * organic[] 按层存参数（layer=-1 表示全部非接触层）；
+     * organic_gen[] 按层存常数光生率。未调用 setter 时 *_enable=0，
+     * model_init / solve_dc 全不进有机分支（默认路径逐位不变）。 */
+    int                 organic_enable;
+    int                 organic_n;
+    pvk_organic_cfg     organic[PVK_ORG_MAX];
+    int                 organic_gen_enable;
+    int                 organic_gen_n;
+    pvk_organic_gen_cfg organic_gen[PVK_ORG_MAX];
 };
 
 /* ----------------------------------------------------------------- */

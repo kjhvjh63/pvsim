@@ -432,7 +432,8 @@ class Simulator:
             contact_mode: int = 0,
             continuation: Optional[Any] = None,
             rescue: bool = False,
-            doping_profile: Optional[Any] = None) -> SimResult:
+            doping_profile: Optional[Any] = None,
+            organic: Optional[Mapping[str, Any]] = None) -> SimResult:
         """按 ``spec.sweep`` 的偏压网格逐点求解，返回 ``SimResult``。
 
         致命配置错误在碰内核之前就以 ``SpecError`` 抛出；warning 级
@@ -473,6 +474,12 @@ class Simulator:
         （在 build_mesh 及现有 setter 之后、得到 x_nm 后调用），或直接
         ``(nd, na)`` 数组对；两数组长度必须都等于节点数（校验后经
         pvk_set_doping_profile 生效于整个扫描）。启用后节点掺杂优先于层标量。
+
+        ``organic``（ABI 9 / B35，opt-in，默认 None 逐位不变）为有机太阳
+        电池模型配置：``{"layers": [{layer, flags, a_singlet_nm,
+        s_binding_eV, knrs_s, taus_s, qe_exciton, rst_exciton}],
+        "gen": [{layer, G_cm3s}]}``；在 build_mesh 之后调用
+        pvk_set_organic / pvk_set_organic_gen。
         """
         fatal, warnings = spec.validate_notes()
         if fatal:
@@ -527,6 +534,22 @@ class Simulator:
                 self.lib.set_bulk_trap_slab_mode(ctx, bmode)
             if contact_mode:
                 self.lib.set_contact_mode(ctx, int(contact_mode))
+            if organic:
+                # ABI 9（B35，opt-in）：有机模型；默认 None 不调用任何新 setter
+                for ent in (organic.get("layers") or []):
+                    self.lib.set_organic(
+                        ctx, int(ent.get("layer", -1)),
+                        int(ent.get("flags", 0)),
+                        float(ent.get("a_singlet_nm", 1.0)),
+                        float(ent.get("s_binding_eV", 0.0)),
+                        float(ent.get("knrs_s", 0.0)),
+                        float(ent.get("taus_s", 1e20)),
+                        float(ent.get("qe_exciton", 1.0)),
+                        float(ent.get("rst_exciton", 1.0)))
+                for ent in (organic.get("gen") or []):
+                    self.lib.set_organic_gen(
+                        ctx, int(ent.get("layer", -1)),
+                        float(ent.get("G_cm3s", 0.0)))
             n_node = self.lib.node_count(ctx)
             if n_node < 3:
                 raise RuntimeError(f"内核建出的网格只有 {n_node} 个节点")
