@@ -124,3 +124,13 @@ Voc/暗 J0 未变。详见平台 `docs/dir1-solarex11-ust-phase0-design.md` §12
 x>38.8 得 0.186 mA/cm² ≈ 官方 Jsc 损失 0.206 mA，与 S.N 配对的读法一致。平台层交换 (sn,sp)
 传入 what-if：暗 J0(n=1)@0.50 ×4.8（3.45e-12，仍差 4×、n=1.27）、1-sun Jsc 38.49→37.35（深区 n
 8.5× 官方）→ 单改配对不闭合，未入内核。详见平台 `docs/dir1-solarex11-ust-phase0-design.md` §13。
+
+## 阶段 3e（2026-12-25）：无内核改动（ABI 10 不变）；平台 opt-in 原型
+
+阶段 3e 未改内核（md5 `596f0ca41d3419e827a6093e321b0e42`）。平台新增 opt-in：
+`build_solarex11_case(optics="atlas_beam_aligned")`（官方 beam 口径：0.3–1.2 µm + 接触列 Al 镜
+R=0.87/其余列 TMM Si/SiN(0.2µm)/air 背反射）与 `run_solarex11_jv_ust(srv_atlas_pairing=False)`
+（把 (sn,sp) 交换传入 `pvk2d_set_iface_srv` 以模拟 Atlas Eq 3-386 配对 (p+ni)/S.N+(n+ni)/S.P，
+kernel 现为 (p+ni)/sp+(n+ni)/sn，未改）。实测：aligned 光学 jgen 40.07、Jsc 37.31（变差）、深基 EFn/n
+基本不变；+srv 配对 Jsc 36.37、暗 J0 3.45e-12（n=1.27）、Voc≈0.64 → 均不闭合。详见平台
+`docs/dir1-solarex11-ust-phase0-design.md` §14。
