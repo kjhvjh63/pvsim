@@ -255,6 +255,15 @@ def bind_signatures(lib: ct.CDLL) -> None:
         _fr.argtypes = [ct.c_void_p, ct.c_int, ct.c_double]
         _fr.restype = ct.c_int
 
+    # ABI 10（B36）：逐节点光生率注入（opt-in，旧 DLL 可以没有）
+    try:
+        _gp = lib.pvk_set_gen_profile
+    except AttributeError:
+        _gp = None
+    if _gp is not None:
+        _gp.argtypes = [ct.c_void_p, ct.c_int, ct.POINTER(ct.c_double)]
+        _gp.restype = ct.c_int
+
     # ── mesh.h ─────────────────────────────────────────────────────────
     lib.pvk_build_mesh.argtypes  = [ct.c_void_p, ct.POINTER(st.Device)]
     lib.pvk_build_mesh.restype   = ct.c_int
@@ -538,6 +547,20 @@ class PvkLib:
             raise RuntimeError("libpvk 不含 pvk_set_float_recomb，需重新构建内核")
         rc = fn(ctx, int(layer), float(R_j))
         self._check(ctx, rc, "set_float_recomb")
+
+    # ── ABI 10（B36）：逐节点光生率注入（opt-in） ─────────────────
+    def set_gen_profile(self, ctx: int, G_cm3s) -> None:
+        """直接注入逐节点光生率 G[i]（cm⁻³ s⁻¹），跳过 optics；None 关闭。"""
+        fn = getattr(self._lib, "pvk_set_gen_profile", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_gen_profile，需重新构建内核")
+        if G_cm3s is None:
+            rc = fn(ctx, 0, None)
+        else:
+            vals = [float(x) for x in G_cm3s]
+            arr = (ct.c_double * len(vals))(*vals)
+            rc = fn(ctx, len(vals), arr)
+        self._check(ctx, rc, "set_gen_profile")
 
     # ── 可动离子迁移（ABI 7） ─────────────────────────────────────
     def set_ion_migration(self, ctx: int, layer: int, z: float,

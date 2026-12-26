@@ -154,6 +154,11 @@ PVK_API void pvk_destroy(pvk_ctx* ctx) {
     pvk__free(ctx->doping_prof_na);
     ctx->doping_prof_nd = NULL;
     ctx->doping_prof_na = NULL;
+    /* ABI 10（B36）：注入的逐节点光生率 */
+    pvk__free(ctx->gen_prof);
+    ctx->gen_prof = NULL;
+    ctx->gen_prof_n = 0;
+    ctx->gen_prof_enable = 0;
 
     /* state fields */
     for (int i = 0; i < PVK_FIELD_COUNT; i++) {
@@ -420,6 +425,34 @@ PVK_API int pvk_set_organic_gen(pvk_ctx* ctx, int layer, double G_cm3s) {
     ctx->organic_gen[k].G_cm3s = G_cm3s;
     ctx->organic_gen_enable = (ctx->organic_gen_n > 0) ? 1 : 0;
     return organic_clear_warm(ctx);
+}
+
+/* ABI 10（B36）：逐节点光生率注入（opt-in；见 pvk.h 注释）。
+ * n<=0 或 G_cm3s==NULL 关闭。值必须有限且 >=0。 */
+PVK_API int pvk_set_gen_profile(pvk_ctx* ctx, int n, const double* G_cm3s) {
+    if (!ctx) return PVK_EINVAL;
+    if (n <= 0 || !G_cm3s) {
+        pvk__free(ctx->gen_prof);
+        ctx->gen_prof = NULL;
+        ctx->gen_prof_n = 0;
+        ctx->gen_prof_enable = 0;
+        return PVK_OK;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!isfinite(G_cm3s[i]) || G_cm3s[i] < 0.0) {
+            pvk__set_error(ctx, PVK_EINVAL,
+                           "set_gen_profile: invalid G at node %d", i);
+            return PVK_EINVAL;
+        }
+    }
+    double* buf = (double*)pvk__malloc(sizeof(double) * (size_t)n);
+    if (!buf) return PVK_EMEM;
+    memcpy(buf, G_cm3s, sizeof(double) * (size_t)n);
+    pvk__free(ctx->gen_prof);
+    ctx->gen_prof = buf;
+    ctx->gen_prof_n = n;
+    ctx->gen_prof_enable = 1;
+    return PVK_OK;
 }
 
 /* ABI 10（B36）：内部浮动复合接触（opt-in；见 pvk.h 注释）。

@@ -167,6 +167,9 @@ struct pvk_ctx {
      * 未调用 pvk_set_float_recomb 时 fr_enable=0，model_init / solve_newton
      * 全不进新分支（既有路径逐位不变）。fr_vj 为最后一次收敛的 V_j（V），
      * 作为下一个偏压点/下一次 solve 的外层未知量初值（暖启动）。 */
+    int                 gen_prof_enable;
+    int                 gen_prof_n;
+    double*             gen_prof;
     int                 fr_enable;
     int                 fr_layer;
     double              fr_R;        /* 仅支持 0（Ω·cm²） */
