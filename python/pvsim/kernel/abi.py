@@ -17,7 +17,7 @@ from typing import Optional, Union
 from . import structs as st
 
 
-PVK_ABI_VERSION = 9  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
+PVK_ABI_VERSION = 10  # 必须等于 csrc/include/pvk/pvk.h 里的 PVK_ABI_VERSION
 ERROR_CODES = {
     0: "PVK_OK",
     1: "PVK_EINVAL",
@@ -245,6 +245,15 @@ def bind_signatures(lib: ct.CDLL) -> None:
     if _orggen is not None:
         _orggen.argtypes = [ct.c_void_p, ct.c_int, ct.c_double]
         _orggen.restype = ct.c_int
+
+    # ABI 10（B36）：内部浮动复合接触（opt-in，旧 DLL 可以没有）
+    try:
+        _fr = lib.pvk_set_float_recomb
+    except AttributeError:
+        _fr = None
+    if _fr is not None:
+        _fr.argtypes = [ct.c_void_p, ct.c_int, ct.c_double]
+        _fr.restype = ct.c_int
 
     # ── mesh.h ─────────────────────────────────────────────────────────
     lib.pvk_build_mesh.argtypes  = [ct.c_void_p, ct.POINTER(st.Device)]
@@ -519,6 +528,16 @@ class PvkLib:
             raise RuntimeError("libpvk 不含 pvk_set_organic_gen，需重新构建内核")
         rc = fn(ctx, int(layer), float(G_cm3s))
         self._check(ctx, rc, "set_organic_gen")
+
+    # ── 内部浮动复合接触（ABI 10 / B36，opt-in） ─────────────────
+    def set_float_recomb(self, ctx: int, layer: int, R_j: float = 0.0) -> None:
+        """层间界面（layer 与 layer+1 之间）浮动复合节点：φn=φp=V_j，
+        净电流=0；R_j 仅支持 0（理想浮动节点，Atlas resist=1e16 极限）。"""
+        fn = getattr(self._lib, "pvk_set_float_recomb", None)
+        if fn is None:
+            raise RuntimeError("libpvk 不含 pvk_set_float_recomb，需重新构建内核")
+        rc = fn(ctx, int(layer), float(R_j))
+        self._check(ctx, rc, "set_float_recomb")
 
     # ── 可动离子迁移（ABI 7） ─────────────────────────────────────
     def set_ion_migration(self, ctx: int, layer: int, z: float,

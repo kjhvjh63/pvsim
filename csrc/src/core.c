@@ -422,6 +422,54 @@ PVK_API int pvk_set_organic_gen(pvk_ctx* ctx, int layer, double G_cm3s) {
     return organic_clear_warm(ctx);
 }
 
+/* ABI 10（B36）：内部浮动复合接触（opt-in；见 pvk.h 注释）。
+ * layer<0 关闭；R_j 仅支持 0（理想浮动节点，Atlas resist=1e16 极限）。 */
+PVK_API int pvk_set_float_recomb(pvk_ctx* ctx, int layer, double R_j) {
+    if (!ctx) return PVK_EINVAL;
+    if (layer < 0) {
+        ctx->fr_enable = 0;
+        ctx->fr_layer = -1;
+        ctx->fr_R = 0.0;
+        ctx->fr_vj = 0.0;
+        ctx->have_solution = 0;
+        ctx->last_J = 0.0;
+        return PVK_OK;
+    }
+    if (!isfinite(R_j) || R_j < 0.0) {
+        pvk__set_error(ctx, PVK_EINVAL, "set_float_recomb: invalid R_j");
+        return PVK_EINVAL;
+    }
+    if (R_j != 0.0) {
+        pvk__set_error(ctx, PVK_EINVAL,
+                       "set_float_recomb: R_j>0 not implemented (only R_j=0)");
+        return PVK_EINVAL;
+    }
+    if (ctx->mesh.n_node >= 3 && ctx->mesh.node_layer) {
+        int nn = ctx->mesh.n_node;
+        int found = -1;
+        for (int i = 0; i + 1 < nn; i++) {
+            if (ctx->mesh.node_layer[i] == layer &&
+                ctx->mesh.node_layer[i + 1] == layer + 1) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 1 || found + 1 >= nn) {
+            pvk__set_error(ctx, PVK_EINVAL,
+                           "set_float_recomb: no interior interface after layer %d",
+                           layer);
+            return PVK_EINVAL;
+        }
+    }
+    if (!ctx->fr_enable || ctx->fr_layer != layer) ctx->fr_vj = 0.0;
+    ctx->fr_enable = 1;
+    ctx->fr_layer = layer;
+    ctx->fr_R = R_j;
+    ctx->have_solution = 0;
+    ctx->last_J = 0.0;
+    return PVK_OK;
+}
+
 /* B24：逐节点掺杂剖面（opt-in，ABI 7 加法符号；见 pvk.h 注释）。 */
 void pvk__doping_profile_reset(pvk_ctx* ctx) {
     if (!ctx) return;

@@ -162,6 +162,15 @@ struct pvk_ctx {
     int                 organic_gen_enable;
     int                 organic_gen_n;
     pvk_organic_gen_cfg organic_gen[PVK_ORG_MAX];
+
+    /* ── ABI 10（B36）：内部浮动复合接触（opt-in） ──
+     * 未调用 pvk_set_float_recomb 时 fr_enable=0，model_init / solve_newton
+     * 全不进新分支（既有路径逐位不变）。fr_vj 为最后一次收敛的 V_j（V），
+     * 作为下一个偏压点/下一次 solve 的外层未知量初值（暖启动）。 */
+    int                 fr_enable;
+    int                 fr_layer;
+    double              fr_R;        /* 仅支持 0（Ω·cm²） */
+    double              fr_vj;       /* warm-start V_j (V) */
 };
 
 /* ----------------------------------------------------------------- */
