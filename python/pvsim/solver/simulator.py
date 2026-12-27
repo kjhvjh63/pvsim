@@ -433,7 +433,9 @@ class Simulator:
             continuation: Optional[Any] = None,
             rescue: bool = False,
             doping_profile: Optional[Any] = None,
-            organic: Optional[Mapping[str, Any]] = None) -> SimResult:
+            organic: Optional[Mapping[str, Any]] = None,
+            float_recomb: Optional[Tuple[int, float]] = None,
+            gen_profile: Optional[Any] = None) -> SimResult:
         """按 ``spec.sweep`` 的偏压网格逐点求解，返回 ``SimResult``。
 
         致命配置错误在碰内核之前就以 ``SpecError`` 抛出；warning 级
@@ -480,6 +482,15 @@ class Simulator:
         s_binding_eV, knrs_s, taus_s, qe_exciton, rst_exciton}],
         "gen": [{layer, G_cm3s}]}``；在 build_mesh 之后调用
         pvk_set_organic / pvk_set_organic_gen。
+
+        ``float_recomb=(layer, R_j)``（ABI 10 / B36，opt-in，默认 None 逐位
+        不变）在层间界面（layer 与 layer+1 之间）插入内部浮动复合节点：
+        φn=φp=V_j、净电流=0；R_j 仅支持 0（理想浮动节点）。在 build_mesh
+        之后调用 pvk_set_float_recomb。
+
+        ``gen_profile``（ABI 10 / B36，opt-in，默认 None 逐位不变）为逐
+        节点光生率数组 G[i]（cm⁻³ s⁻¹，长度=网格节点数）；调用后内核跳过
+        光学计算直接使用该剖面（build_mesh 之后调用 pvk_set_gen_profile）。
         """
         fatal, warnings = spec.validate_notes()
         if fatal:
@@ -512,6 +523,16 @@ class Simulator:
             if rescue:
                 self.lib.set_rescue(ctx, 1)
             self.lib.build_mesh(ctx, dev)
+            if float_recomb is not None:
+                # ABI 10（B36，opt-in）：内部浮动复合接触；默认 None 不调用
+                fr = (tuple(float_recomb) if isinstance(float_recomb, (tuple, list))
+                      else (int(float_recomb.get("layer", -1)),
+                            float(float_recomb.get("R_j", 0.0))))
+                self.lib.set_float_recomb(
+                    ctx, int(fr[0]),
+                    float(fr[1]) if len(fr) > 1 else 0.0)
+            if gen_profile is not None:
+                self.lib.set_gen_profile(ctx, gen_profile)
             if iface_sheet is not None:
                 self.lib.set_iface_sheet(ctx, int(iface_sheet[0]),
                                          float(iface_sheet[1]))

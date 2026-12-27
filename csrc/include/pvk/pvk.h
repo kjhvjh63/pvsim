@@ -24,8 +24,10 @@ extern "C" {
  * ABI 8：pvk_layer 末尾追加 defect_log_qp/defect_log_qn（缺陷 DOS 稳态
  * 俘获电荷表，opt-in，NULL=关闭）。pvk2d 的 PVK2D_ABI_VERSION 不变（仍 7）。
  * ABI 9（B35）：新增 pvk_set_organic / pvk_set_organic_gen（有机太阳电池
- * 模型，opt-in，纯加法；公共结构体布局不变）。 */
-#define PVK_ABI_VERSION 9
+ * 模型，opt-in，纯加法；公共结构体布局不变）。
+ * ABI 10（B36）：新增 pvk_set_float_recomb（内部浮动复合接触，Atlas com
+ * 电极口径，opt-in，纯加法；公共结构体布局不变）。 */
+#define PVK_ABI_VERSION 10
 
 /* ------------------------------------------------------------ */
 /* PVK_API — DLL export/import decorator (Windows) or no-op (POSIX).
@@ -195,6 +197,30 @@ PVK_API int pvk_set_organic(pvk_ctx* ctx, int layer, int flags,
  * 光学产生率（跳过 pvk_optics_compute，同时写入 G_OPT 场）。
  * 修改会清空 warm-start。 */
 PVK_API int pvk_set_organic_gen(pvk_ctx* ctx, int layer, double G_cm3s);
+
+/* ---------------- ABI 10（B36）：内部浮动复合接触（opt-in） ----------------
+ * 在层间界面（layer 与 layer+1 之间）插入浮动欧姆电极（Atlas solarex12
+ * 内部 `com` 电极语义），界面两侧节点（左层末节点、右层首节点）：
+ *   - φn = φp = V_j（V_j 为额外全局未知量）；
+ *   - ψ 按各自层的理想欧姆接触钉死：ψ = ψ_neutral(layer) - V_j
+ *     （两侧各用自己层的电中性电位，因此 n+/p+ 界面被电极隔开，原有
+ *      的耗尽势垒不再存在；等价于零厚度内部金属电极）；
+ *   - V_j 由电流平衡方程决定：电极外侧两条边（左层内、右层内）总电流
+ *     连续 (Jn+Jp)_left = (Jn+Jp)_right（无外部电流 = 净电流 0）；
+ *   - 增广 Newton：A·du + c·dV_j = -r，g·du = -F（Schur/bordering 解；
+ *     c 在两侧节点的 ψ/φn/φp 六行：ψ 行 +1/Vt，φ 行 -1/Vt）。
+ * layer 为左侧层号（0 起），须为内部层间界面。
+ * R_j 为串联欧姆面积电阻（Ω·cm²）；当前仅实现 R_j=0（理想浮动电极，
+ * 对应 Atlas `resist=1e16` 极限：外电流≈0），R_j>0 返回 PVK_EINVAL。
+ * 不调用时 ctx 全零，既有路径逐位不变。修改会清空 warm-start。 */
+PVK_API int pvk_set_float_recomb(pvk_ctx* ctx, int layer, double R_j);
+
+/* ABI 10（B36）：逐节点光生率注入（opt-in）。调用后 pvk_solve_dc 跳过
+ * 光学计算，直接用 G_cm3s[0..n-1]（cm⁻³ s⁻¹）作为 G_OPT 场
+ * （n 必须等于节点数，在 build_mesh 后校验；n<=0 或 G_cm3s=NULL 关闭）。
+ * 用于把子电池分解的 G(y) 原样拼到全栈网格（Stage 2：同一 G(y) /
+ * 同一 optics 预算）。值必须有限且 >=0；不调用时既有路径逐位不变。 */
+PVK_API int pvk_set_gen_profile(pvk_ctx* ctx, int n, const double* G_cm3s);
 
 /* ---------------- ABI 7：可动离子迁移（卤素空位等） ----------------
  * 连续介质模型：单一可动离子种类，只在 layer 内可动（层外强制 0），
