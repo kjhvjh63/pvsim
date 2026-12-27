@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define PVK2D_ABI_VERSION 10 /* ABI 10：追加 pvk2d_set_ust / pvk2d_set_ust_scale（B33，opt-in） */
+#define PVK2D_ABI_VERSION 11 /* ABI 11：追加 pvk2d_set_float_recomb / pvk2d_set_float_vj / pvk2d_get_float_vj（B37，opt-in） */
 
 typedef struct pvk2d_ctx pvk2d_ctx;
 
@@ -205,6 +205,7 @@ PVK_API int pvk2d_get_field(pvk2d_ctx* ctx, int field, double* out, int n);
 #define PVK2D_CAP_BANDED_FIRST (1u << 5) /* pvk2d_set_banded_mode 可用（B29） */
 #define PVK2D_CAP_SCHOTTKY   (1u << 6)   /* pvk2d_set_schottky 可用（B32/ABI 9） */
 #define PVK2D_CAP_UST        (1u << 7)   /* pvk2d_set_ust / reset_ust_scale 可用（B33/ABI 10） */
+#define PVK2D_CAP_FLOAT_RECOM (1u << 8)  /* pvk2d_set_float_recomb/set_float_vj/get_float_vj 可用（B37/ABI 11） */
 
 /* 初值模式（设置后内部状态失效，下次 equilibrium/solve 重新生成）：
  *   0 = 第 0 列 1D 平衡后横向复制（默认，逐位不变）
@@ -289,6 +290,24 @@ PVK_API int pvk2d_set_ust(pvk2d_ctx* ctx, const unsigned char* mask,
                           const double* arich_n, const double* arich_p,
                           const double* mtun_n, const double* mtun_p);
 PVK_API int pvk2d_set_ust_scale(pvk2d_ctx* ctx, double scale);
+
+/* B37（ABI 11）：2D 浮动复合接触（opt-in，默认关；须在 set_mesh 之后调用）。
+ * 在 n 个浮空节点上施加选择性浮动电极边界（仿 1D ABI 10 pvk_set_float_recomb
+ * 的双节点 fr 语义），V_j 为外层标量迭代量（pvk2d_set_float_vj 传入）：
+ *   idx[k] 浮空节点号（0..N-1）；nb[k] 该节点少子拉平的同列内侧邻点
+ *   （须与 idx[k] 竖向 4-邻域：|nb-idx|==nx，且 nb 不是浮空节点）；
+ *   nb[k]=-1 表示只钉多子、少子按欧姆钉平衡（不拉平）。
+ * 固定 V_j 时每个浮空节点 i：
+ *   ψ_i = psi_neu[i] + V_j；
+ *   多子 φ_maj = +V_j（Nd>=Na→电子、否则空穴；随 ψ 平移即 Yn/Zp 回中性平衡值）；
+ *   少子 φ_min(i) = φ_min(nb)（nb>=0，零少子电流）/ 中性平衡值（nb=-1）。
+ * R_j 仅支持 0（理想浮动节点；>0 返回 PVK_EINVAL）。n=0 或 idx=NULL 清除。
+ * 调用后内部状态失效（下次 equilibrium/solve 重建；默认未调用时旧路径逐位不变）。 */
+PVK_API int pvk2d_set_float_recomb(pvk2d_ctx* ctx, int n, const int* idx,
+                                   const int* nb, double R_j);
+/* 设置/读取外层迭代 V_j（V）。set 不清理 have_state（保持暖启动）。 */
+PVK_API int pvk2d_set_float_vj(pvk2d_ctx* ctx, double vj);
+PVK_API int pvk2d_get_float_vj(pvk2d_ctx* ctx, double* vj);
 
 #ifdef __cplusplus
 }
