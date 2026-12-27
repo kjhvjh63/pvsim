@@ -101,6 +101,18 @@ struct pvk2d_ctx {
      * 0=关，1=Krylov 失败后兜底（B28），2=带状优先（B29，banded-first） */
     int banded;
 
+    /* B37（ABI 11）：2D 浮动复合接触（opt-in；fr_n=0 默认关）。
+     * fr_idx[fr_n] 浮空节点；fr_nb[fr_n] 少子拉平内侧邻点（-1=不拉平）；
+     * fr_mask[N] 1=浮空节点；fr_pos[N] 节点→fr 序号（-1 非浮空）；fr_vj 外层 Vj。 */
+    int fr_n;
+    int fr_enable;
+    int *fr_idx;
+    int *fr_nb;
+    unsigned char *fr_mask;
+    int *fr_pos;
+    double fr_vj;
+    double fr_R;
+
     unsigned char *pin_psi, *pin_yn, *pin_zp, *pin_anod;
     unsigned char *slave_n, *slave_p, *surf, *surf_e, *gen;
 
@@ -169,6 +181,19 @@ static double bernp(double z) {
 /* 网格与参数                                                          */
 /* ------------------------------------------------------------------ */
 
+/* B37（ABI 11）：清空浮动复合接触状态（set_mesh/清除/set_float_recomb 前置）。 */
+static void pvk2d_fr_clear(pvk2d_ctx* c) {
+    if (!c) return;
+    free(c->fr_idx); c->fr_idx = NULL;
+    free(c->fr_nb); c->fr_nb = NULL;
+    free(c->fr_mask); c->fr_mask = NULL;
+    free(c->fr_pos); c->fr_pos = NULL;
+    c->fr_n = 0;
+    c->fr_enable = 0;
+    c->fr_vj = 0.0;
+    c->fr_R = 0.0;
+}
+
 static void pvk2d_free_arrays(pvk2d_ctx* c) {
     if (!c) return;
 #define F(p) do { free(p); (p) = NULL; } while (0)
@@ -187,6 +212,7 @@ static void pvk2d_free_arrays(pvk2d_ctx* c) {
     F(c->ust_mask); F(c->ust_bn); F(c->ust_bp);
     F(c->ust_arn); F(c->ust_arp); F(c->ust_mtn); F(c->ust_mtp);
     c->ust_scale = 1.0;
+    pvk2d_fr_clear(c);
     F(c->psi_neu); F(c->yn_pin); F(c->zp_pin); F(c->p0s); F(c->n0s);
     F(c->pin_psi); F(c->pin_yn); F(c->pin_zp); F(c->pin_anod);
     F(c->slave_n); F(c->slave_p); F(c->surf); F(c->surf_e); F(c->gen);
@@ -586,7 +612,9 @@ static void jadd(pvk2d_ctx* c, int row, int col, double v) {
 /* 行是否是约束行（钉扎/局部平衡/inactive），正常物理项不再进入 */
 static int row_is_cons(const pvk2d_ctx* c, int blk, int i) {
     int sch = (c->sch_mask && c->sch_mask[i]) ? 1 : 0;
+    (void)blk;
     if (c->active && !c->active[i]) return 1;   /* Phase 2b */
+    if (c->fr_mask && c->fr_mask[i]) return 1;   /* B37：浮空复合接触节点三行均约束 */
     if (blk == 0) return (c->pin_psi && c->pin_psi[i]) || sch;
     if (c->poisson_only) return 1;   /* Phase 2a：载流子行全部冻结 */
     if (sch) return 0;               /* B32：Schottky 节点 Yn/Zp 走电流 BC */
@@ -994,6 +1022,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         for (i = 0; i < N; ++i) {
             double g = 1.0, dgzp = 0.0;
             if (c->active && !c->active[i]) continue;
+            if (c->fr_mask && c->fr_mask[i]) continue;
             if (!c->surf[i]) continue;
             if (c->contact_model == 1 && c->top_srv_xref > 0 &&
                 c->top_srv_exp > 0) {
@@ -1016,6 +1045,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         for (i = 0; i < N; ++i) {
             double g = 1.0, dgyn = 0.0;
             if (c->active && !c->active[i]) continue;
+            if (c->fr_mask && c->fr_mask[i]) continue;
             if (!c->surf_e[i]) continue;
             if (c->contact_model == 1 && c->top_srv_xref > 0 &&
                 c->top_srv_exp > 0) {
@@ -1042,6 +1072,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
         for (i = 0; i < N; ++i) {
             double A, vsn, vsp;
             if (c->active && !c->active[i]) continue;
+            if (c->fr_mask && c->fr_mask[i]) continue;
             if (!c->sch_mask[i]) continue;
             A = c->dxw[i % nx];
             vsn = c->sch_vsn[i];
@@ -1072,6 +1103,7 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
             double GTe = 0.0, GTp = 0.0, dGedn = 0.0, dGpdp = 0.0;
             double ni, n, p;
             if (c->active && !c->active[i]) continue;
+            if (c->fr_mask && c->fr_mask[i]) continue;
             if (!c->ust_mask[i]) continue;
             ni = c->ni[i];
             n = ni * Yn[i];
@@ -1180,6 +1212,69 @@ static void pvk2d_assemble(pvk2d_ctx* c, double V, const double* G,
     /* 约束行 */
     for (i = 0; i < N; ++i) {
         if (c->active && !c->active[i]) continue;   /* 已在节点循环固定 */
+        if (c->fr_mask && c->fr_mask[i]) {
+            /* B37（ABI 11）：浮动复合接触节点（选择性浮动电极，V_j=fr_vj）。
+             * ψ_i=psi_neu[i]+Vj；多子 φ=+Vj（Yn/Zp=中性平衡值）；
+             * 少子 φ_min(i)=φ_min(nb)（nb>=0，零少子电流）或中性平衡值（nb<0）。 */
+            int k = c->fr_pos ? c->fr_pos[i] : -1;
+            int nb = (k >= 0) ? c->fr_nb[k] : -1;
+            int maj_n = (c->Nd[i] >= c->Na[i]);
+            double arg = clampd((c->psi_neu[i] + c->u_off[i]) / Vt,
+                                -700.0, 700.0);
+            R[i] = psi[i] - (c->psi_neu[i] + c->fr_vj);
+            if (with_jac) jadd(c, i, i, 1.0);
+            if (c->poisson_only) {
+                R[N + i] = Yn[i] - c->Yn_frz[i];
+                R[2 * N + i] = Zp[i] - c->Zp_frz[i];
+                if (with_jac) {
+                    jadd(c, N + i, N + i, 1.0);
+                    jadd(c, 2 * N + i, 2 * N + i, 1.0);
+                }
+                continue;
+            }
+            if (maj_n) {
+                R[N + i] = Yn[i] - exp(arg);
+                if (with_jac) jadd(c, N + i, N + i, 1.0);
+                if (nb >= 0) {
+                    double li = log(fmax(Zp[i], 1e-300));
+                    double ln = log(fmax(Zp[nb], 1e-300));
+                    R[2 * N + i] = (li - ln)
+                                   + (psi[i] + c->u_off[i]
+                                      - psi[nb] - c->u_off[nb]) / Vt;
+                    if (with_jac) {
+                        jadd(c, 2 * N + i, 2 * N + i,
+                             1.0 / fmax(Zp[i], 1e-300));
+                        jadd(c, 2 * N + i, 2 * N + nb,
+                             -1.0 / fmax(Zp[nb], 1e-300));
+                        jadd(c, 2 * N + i, i, 1.0 / Vt);
+                        jadd(c, 2 * N + i, nb, -1.0 / Vt);
+                    }
+                } else {
+                    R[2 * N + i] = Zp[i] - exp(-arg);
+                    if (with_jac) jadd(c, 2 * N + i, 2 * N + i, 1.0);
+                }
+            } else {
+                R[2 * N + i] = Zp[i] - exp(-arg);
+                if (with_jac) jadd(c, 2 * N + i, 2 * N + i, 1.0);
+                if (nb >= 0) {
+                    double li = log(fmax(Yn[i], 1e-300));
+                    double ln = log(fmax(Yn[nb], 1e-300));
+                    R[N + i] = (li - ln)
+                               - (psi[i] + c->u_off[i]
+                                  - psi[nb] - c->u_off[nb]) / Vt;
+                    if (with_jac) {
+                        jadd(c, N + i, N + i, 1.0 / fmax(Yn[i], 1e-300));
+                        jadd(c, N + i, N + nb, -1.0 / fmax(Yn[nb], 1e-300));
+                        jadd(c, N + i, i, -1.0 / Vt);
+                        jadd(c, N + i, nb, 1.0 / Vt);
+                    }
+                } else {
+                    R[N + i] = Yn[i] - exp(arg);
+                    if (with_jac) jadd(c, N + i, N + i, 1.0);
+                }
+            }
+            continue;
+        }
         if (c->sch_mask && c->sch_mask[i]) {
             double pin = c->sch_psi0[i]
                          + ((c->pin_anod && c->pin_anod[i]) ? V : 0.0);
@@ -1641,9 +1736,11 @@ static int pvk2d_dense_lu(pvk2d_ctx* c, const double* b, double* x) {
 static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
                              double* Yn, double* Zp) {
     int i, N = c->N;
+    double Vt = c->Vt;
     for (i = 0; i < N; ++i) {
         int sch;
         if (c->active && !c->active[i]) continue;   /* inactive 忽略 pin */
+        if (c->fr_mask && c->fr_mask[i]) continue;  /* B37：fr 节点单独施加 */
         sch = (c->sch_mask && c->sch_mask[i]) ? 1 : 0;
         if (sch)
             psi[i] = c->sch_psi0[i]
@@ -1657,6 +1754,7 @@ static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
     }
     for (i = 0; i < N; ++i) {
         if (c->active && !c->active[i]) continue;
+        if (c->fr_mask && c->fr_mask[i]) continue;
         if (c->sch_mask && c->sch_mask[i]) continue;   /* B32：不做局部平衡 */
         if (c->slave_p && c->slave_p[i]) {
             Yn[i] = fmax(Yn[i], 1e-300);
@@ -1665,6 +1763,40 @@ static void pvk2d_apply_pins(pvk2d_ctx* c, double V, double* psi,
         if (c->slave_n && c->slave_n[i]) {
             Zp[i] = fmax(Zp[i], 1e-300);
             Yn[i] = 1.0 / Zp[i];
+        }
+    }
+    /* B37：浮动复合接触节点（选择性浮动电极，V_j=ctx->fr_vj）：
+     * ψ=psi_neu+Vj；多子 φ=+Vj（Yn/Zp 取中性平衡值）；
+     * 少子 φ_min(i)=φ_min(nb)（nb>=0，零少子电流）或中性平衡值（nb<0 欧姆）。 */
+    if (c->fr_n > 0 && c->fr_enable) {
+        for (i = 0; i < c->fr_n; ++i) {
+            int k = c->fr_idx[i];
+            if (c->active && !c->active[k]) continue;
+            psi[k] = c->psi_neu[k] + c->fr_vj;
+            double arg = clampd((c->psi_neu[k] + c->u_off[k]) / Vt, -700.0, 700.0);
+            if (c->Nd[k] >= c->Na[k]) Yn[k] = exp(arg);
+            else Zp[k] = exp(-arg);
+        }
+        for (i = 0; i < c->fr_n; ++i) {
+            int k = c->fr_idx[i], nb = c->fr_nb[i];
+            if (c->active && !c->active[k]) continue;
+            int maj_n = (c->Nd[k] >= c->Na[k]);
+            if (nb < 0) {
+                double arg = clampd((c->psi_neu[k] + c->u_off[k]) / Vt,
+                                    -700.0, 700.0);
+                if (maj_n) Zp[k] = exp(-arg);
+                else Yn[k] = exp(arg);
+            } else if (maj_n) {
+                double d = clampd((psi[nb] + c->u_off[nb]
+                                   - psi[k] - c->u_off[k]) / Vt,
+                                  -700.0, 700.0);
+                Zp[k] = fmax(Zp[nb] * exp(d), 1e-300);
+            } else {
+                double d = clampd((psi[k] + c->u_off[k]
+                                   - psi[nb] - c->u_off[nb]) / Vt,
+                                  -700.0, 700.0);
+                Yn[k] = fmax(Yn[nb] * exp(d), 1e-300);
+            }
         }
     }
 }
@@ -2223,7 +2355,8 @@ unsigned pvk2d_capabilities(void) {
     return (unsigned)(PVK2D_CAP_INIT_MODE | PVK2D_CAP_SET_STATE |
                       PVK2D_CAP_ACTIVE | PVK2D_CAP_IFACE_SRV |
                       PVK2D_CAP_BANDED | PVK2D_CAP_BANDED_FIRST |
-                      PVK2D_CAP_SCHOTTKY | PVK2D_CAP_UST);
+                      PVK2D_CAP_SCHOTTKY | PVK2D_CAP_UST |
+                      PVK2D_CAP_FLOAT_RECOM);
 }
 
 int pvk2d_set_init_mode(pvk2d_ctx* c, int mode) {
@@ -2535,6 +2668,108 @@ int pvk2d_set_ust_scale(pvk2d_ctx* c, double scale) {
     if (!c) return PVK_EAPI;
     if (!isfinite(scale)) return PVK_EINVAL;
     c->ust_scale = clampd(scale, 0.0, 1.0);
+    return PVK_OK;
+}
+
+/* B37（ABI 11）：2D 浮动复合接触（opt-in，默认关）。
+ * 语义见 pvk2d.h：n 个浮空节点 idx[k]，少子拉平内侧邻点 nb[k]（竖向邻点
+ * |nb-idx|==nx 或 -1），R_j 仅支持 0。n=0/idx=NULL 清除。 */
+int pvk2d_set_float_recomb(pvk2d_ctx* c, int n, const int* idx,
+                           const int* nb, double R_j) {
+    int k, i;
+    if (!c || !c->psi) return PVK_EAPI;       /* 须先 set_mesh */
+    pvk2d_fr_clear(c);
+    if (n < 0) {
+        pvk2d_seterr(c, "set_float_recomb: n<0");
+        return PVK_EINVAL;
+    }
+    if (n == 0 || !idx) {
+        c->have_state = 0;
+        c->need_seed = 0;
+        return PVK_OK;
+    }
+    if (!nb) {
+        pvk2d_seterr(c, "set_float_recomb: nb NULL");
+        return PVK_EINVAL;
+    }
+    if (!isfinite(R_j) || R_j < 0.0) {
+        pvk2d_seterr(c, "set_float_recomb: invalid R_j");
+        return PVK_EINVAL;
+    }
+    if (R_j != 0.0) {
+        pvk2d_seterr(c, "set_float_recomb: R_j>0 not implemented (only R_j=0)");
+        return PVK_EINVAL;
+    }
+    if (n > c->N) {
+        pvk2d_seterr(c, "set_float_recomb: n>N");
+        return PVK_EINVAL;
+    }
+    c->fr_idx = (int*)pvk2d_alloc(sizeof(int) * (size_t)n);
+    c->fr_nb = (int*)pvk2d_alloc(sizeof(int) * (size_t)n);
+    c->fr_mask = (unsigned char*)pvk2d_alloc((size_t)c->N);
+    c->fr_pos = (int*)pvk2d_alloc(sizeof(int) * (size_t)c->N);
+    if (!c->fr_idx || !c->fr_nb || !c->fr_mask || !c->fr_pos) {
+        pvk2d_fr_clear(c);
+        pvk2d_seterr(c, "out of memory");
+        return PVK_EMEM;
+    }
+    for (i = 0; i < c->N; ++i) c->fr_pos[i] = -1;
+    for (k = 0; k < n; ++k) {
+        int ii = idx[k], nbb = nb[k];
+        if (ii < 0 || ii >= c->N) {
+            pvk2d_seterr(c, "set_float_recomb: idx out of range");
+            pvk2d_fr_clear(c);
+            return PVK_EINVAL;
+        }
+        if (c->fr_pos[ii] >= 0) {
+            pvk2d_seterr(c, "set_float_recomb: duplicate idx");
+            pvk2d_fr_clear(c);
+            return PVK_EINVAL;
+        }
+        if (nbb != -1 &&
+            (nbb < 0 || nbb >= c->N ||
+             !(nbb == ii + c->nx || ii == nbb + c->nx))) {
+            pvk2d_seterr(c, "set_float_recomb: nb must be vertical neighbor or -1");
+            pvk2d_fr_clear(c);
+            return PVK_EINVAL;
+        }
+        c->fr_pos[ii] = k;
+    }
+    for (k = 0; k < n; ++k) {
+        c->fr_idx[k] = idx[k];
+        c->fr_nb[k] = nb[k];
+        c->fr_mask[idx[k]] = 1;
+    }
+    for (k = 0; k < n; ++k) {
+        int nbb = nb[k];
+        if (nbb >= 0 && c->fr_mask[nbb]) {
+            pvk2d_seterr(c, "set_float_recomb: nb is a float node");
+            pvk2d_fr_clear(c);
+            return PVK_EINVAL;
+        }
+    }
+    c->fr_n = n;
+    c->fr_enable = 1;
+    c->fr_R = 0.0;
+    c->fr_vj = 0.0;
+    c->have_state = 0;
+    c->need_seed = 0;
+    return PVK_OK;
+}
+
+int pvk2d_set_float_vj(pvk2d_ctx* c, double vj) {
+    if (!c) return PVK_EINVAL;
+    if (!isfinite(vj)) {
+        pvk2d_seterr(c, "set_float_vj: invalid vj");
+        return PVK_EINVAL;
+    }
+    c->fr_vj = vj;      /* 保持 have_state/need_seed：暖启动 */
+    return PVK_OK;
+}
+
+int pvk2d_get_float_vj(pvk2d_ctx* c, double* vj) {
+    if (!c || !vj) return PVK_EINVAL;
+    *vj = c->fr_vj;
     return PVK_OK;
 }
 
