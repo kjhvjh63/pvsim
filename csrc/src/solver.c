@@ -351,91 +351,6 @@ static double edge_flux_p(const pvk_model* m, int i, double pL, double pR,
     return mu * m->Vt / m->h[i] * (pL * bern(dp) - pR * bern(-dp));
 }
 
-/* ABI 10（B36）：内部浮动复合节点（双节点电极）的边通量（与 residual
- * 同公式/同符号）。fr_node=i 为左层末节点，i+1 为右层首节点，两者都钉
- * φn=φp=Vj；电流平衡取两外侧边：左 eL=i-1 (i-1→i)、右 eR=i+1
- * (i+1→i+2)。 */
-static void fr_edge_flux_one(const pvk_model* m, const double* u,
-                             const double* nbuf, const double* pbuf, int e,
-                             double* jn, double* jp) {
-    int n = m->n;
-    double duR = u[e+1] - u[e];
-    double dnR, dpR;
-    if (m->fd_enable) {
-        dnR = fd_log(nbuf[e+1], nbuf[e]) - (u[n+e+1] - u[n+e]);
-        dpR = fd_log(pbuf[e], pbuf[e+1]) - (u[2*n+e+1] - u[2*n+e]);
-    } else {
-        dnR = duR + (m->chis[e+1] - m->chis[e])
-              + log(m->Nc[e+1] / m->Nc[e]);
-        dpR = duR + (m->chis[e+1] - m->chis[e])
-              + (m->egs[e+1] - m->egs[e]) + log(m->Nv[e] / m->Nv[e+1]);
-    }
-    *jn = edge_flux_n(m, e, nbuf[e], nbuf[e+1], dnR, m->mun[e+1]);
-    *jp = edge_flux_p(m, e, pbuf[e], pbuf[e+1], dpR, m->mup[e+1]);
-}
-
-static void fr_edge_fluxes(const pvk_model* m, const double* u,
-                           const double* nbuf, const double* pbuf,
-                           double* jnL, double* jnR,
-                           double* jpL, double* jpR) {
-    int i = m->fr_node;
-    fr_edge_flux_one(m, u, nbuf, pbuf, i - 1, jnL, jpL);
-    fr_edge_flux_one(m, u, nbuf, pbuf, i + 1, jnR, jpR);
-}
-
-/* 界面总电流平衡残差（原始通量差）：f = (Jn+Jp)_right - (Jn+Jp)_left，
- * 单位 cm⁻²s⁻¹；s 返回 Σ|J| 作为相对归一尺度（可为 NULL）。
- * Newton 增广方程用原始 f（线性缩放不变，避免大失衡下比值的饱和
- * 使 ∂F/∂V_j→0）；收敛判据用 f/s 的无量纲相对量。 */
-static double fr_balance_ex(const pvk_model* m, const double* u,
-                            const double* nbuf, const double* pbuf,
-                            double* scale_out) {
-    if (m->fr_node < 0) {
-        if (scale_out) *scale_out = 0.0;
-        return 0.0;
-    }
-    double jnL, jnR, jpL, jpR;
-    fr_edge_fluxes(m, u, nbuf, pbuf, &jnL, &jnR, &jpL, &jpR);
-    double f = (jnR + jpR) - (jnL + jpL);
-    double s = fabs(jnR) + fabs(jnL) + fabs(jpR) + fabs(jpL);
-    if (scale_out) *scale_out = s;
-    return f;
-}
-
-/* 相对失衡 F = f / max(Σ|J|, floor, 1e-30)（无量纲；电流连续 ⇔ F=0）。
- * floor 取与连续性行同口径的物理尺度 smax·hc（smax 全器件
- * max(|R|,|G|,ni/τ)），避免暗态/平衡处通量是舍入噪声时比值饱和到 ±1。 */
-static double fr_balance_floor(const pvk_model* m, const double* u,
-                               const double* nbuf, const double* pbuf,
-                               double floor_scale) {
-    if (m->fr_node < 0) return 0.0;
-    double s = 0.0;
-    double f = fr_balance_ex(m, u, nbuf, pbuf, &s);
-    if (floor_scale > s) s = floor_scale;
-    if (!(s > 1e-30)) s = 1e-30;
-    double out = f / s;
-    return isfinite(out) ? out : 1e6;
-}
-
-static double fr_dev_smax(const pvk_model* m, const double* rnet) {
-    double smax = 0.0;
-    for (int i = 0; i < m->n; i++) {
-        double t = 1.0 / (1.0 / m->taun[i] + 1.0 / m->taup[i]);
-        double s = fmax(fabs(rnet ? rnet[i] : 0.0), fabs(m->G[i]));
-        if (m->ni[i] / t > s) s = m->ni[i] / t;
-        if (s > smax) smax = s;
-    }
-    return smax;
-}
-
-static double fr_balance(const pvk_model* m, const double* u,
-                         const double* nbuf, const double* pbuf,
-                         const double* rnet) {
-    if (m->fr_node < 0) return 0.0;
-    return fr_balance_floor(m, u, nbuf, pbuf,
-                            fr_dev_smax(m, rnet) * m->hc[m->fr_node]);
-}
-
 /* 端面表面复合的**外流**粒子通量（cm⁻²s⁻¹，正数 = 载流子离开器件）：
  *    J_out = S·(c_s - c0)，c_s 取端部第一个自由节点的少子密度。
  * 只在「端点本身就是半导体」的裸结 deck 上启用（srv>0）；金属电极
@@ -982,10 +897,18 @@ static double residual(const pvk_model* m, const double* u, double* r,
          * φn=φp=V_j；V_j 由第 3n+1 行总电流平衡方程定。 */
         if (i == m->fr_node || i == m->fr_node + 1) {
             double uv = m->fr_V / m->Vt;
-            double un = (i == m->fr_node) ? m->fr_un0 : m->fr_un1;
-            r[i]           = u[i]           - (un - uv);
-            r[n + i]       = u[n + i]       - uv;
-            r[2 * n + i]   = u[2 * n + i]   - uv;
+            int left = (i == m->fr_node);
+            double un = left ? m->fr_un0 : m->fr_un1;
+            int nb = left ? (i - 1) : (i + 1);     /* 内侧邻点（同子电池） */
+            int maj_n = (m->Nd[i] >= m->Na[i]);    /* 多数载流子：电子? */
+            r[i] = u[i] - (un - uv);
+            if (maj_n) {
+                r[n + i]     = u[n + i]     - uv;
+                r[2 * n + i] = u[2 * n + i] - u[2 * n + nb];
+            } else {
+                r[2 * n + i] = u[2 * n + i] - uv;
+                r[n + i]     = u[n + i]     - u[n + nb];
+            }
             double a = fabs(r[i]);
             if (fabs(r[n+i]) > a) a = fabs(r[n+i]);
             if (fabs(r[2*n+i]) > a) a = fabs(r[2*n+i]);
@@ -1236,13 +1159,8 @@ static double residual(const pvk_model* m, const double* u, double* r,
             rsum2 += r[n+i]*r[n+i] + r[2*n+i]*r[2*n+i];
         }
     }
-    /* ABI 10（B36）：浮动复合结的电流平衡残差并入 2-范数（相对量，
-     * 与连续性行同口径 smax·hc 作下限）。fr_node<0 不进此分支。 */
-    if (m->fr_node >= 0) {
-        double frF = fr_balance_floor(m, u, nbuf, pbuf,
-                                      smax * m->hc[m->fr_node]);
-        rsum2 += frF * frF;
-    }
+    /* ABI 10（B36-C2）：V_j 由外层标量迭代给定，内层不再把界面电流平衡
+     * 并入 2-范数（fr_node>=0 与默认路径的残差口径一致）。 */
     if (!isfinite(rmax) || !isfinite(rsum2)) {
         if (rel_out) *rel_out = 1e300;
         if (hidden_out) *hidden_out = 1e300;
@@ -1302,13 +1220,23 @@ static void residual_local(const pvk_model* m, const double* u, int i,
         out[2] = u[2 * n + i]   - m->wp_bc[e];
         return;
     }
-    /* ABI 10（B36）：内部浮动欧姆电极（双节点）：ψ/φn/φp 全钉。 */
+    /* ABI 10（B36-C2）：内部浮动欧姆电极（双节点，选择性接触口径）：
+     * ψ 钉中性值随 Vj 平移；多数载流子 φ=uv；少数载流子 φ 与内侧邻点
+     * 拉平（零少子电流，与内核 cpl 接触模型/Stage 1 子电池端点一致）。 */
     if (i == m->fr_node || i == m->fr_node + 1) {
         double uv = m->fr_V / m->Vt;
-        double un = (i == m->fr_node) ? m->fr_un0 : m->fr_un1;
-        out[0] = u[i]           - (un - uv);
-        out[1] = u[n + i]       - uv;
-        out[2] = u[2 * n + i]   - uv;
+        int left = (i == m->fr_node);
+        double un = left ? m->fr_un0 : m->fr_un1;
+        int nb = left ? (i - 1) : (i + 1);
+        int maj_n = (m->Nd[i] >= m->Na[i]);
+        out[0] = u[i] - (un - uv);
+        if (maj_n) {
+            out[1] = u[n + i]     - uv;
+            out[2] = u[2 * n + i] - u[2 * n + nb];
+        } else {
+            out[2] = u[2 * n + i] - uv;
+            out[1] = u[n + i]     - u[n + nb];
+        }
         return;
     }
 
@@ -2458,23 +2386,6 @@ static int conserve_ok(const pvk_model* m, const double* u, double tol,
     return imb <= tol;
 }
 
-/* ABI 10（B36）浮动电极路径的守恒闸门：全 6 层亮态停滞解会出现
- * 阴极/阳极电流不相等的伪收敛（局部电流在 ucSi p+ 层漂移 ~2 mA/cm²），
- * 必须拒绝放行。电流下限 1e-3 mA/cm² 让暗态零偏（两端都是 ~1e-5 噪声）
- * 仍可收敛；tol=5%。仅 fr_node>=0 时启用，默认路径逐位不变。 */
-static int fr_conserve_ok(const pvk_model* m, const double* u,
-                          double* jl_out, double* jr_out) {
-    double jl = 0.0, jr = 0.0;
-    if (jl_out) *jl_out = jl;
-    if (jr_out) *jr_out = jr;
-    if (!terminal_currents(m, u, &jl, &jr)) return 1;
-    if (jl_out) *jl_out = jl;
-    if (jr_out) *jr_out = jr;
-    double den = fmax(fmax(fabs(jl), fabs(jr)), 1e-3);
-    double imb = fabs(jl - jr) / den;
-    return (isfinite(imb) && imb <= 0.05);
-}
-
 static int solve_newton(pvk_model* m, double* u,
                         const pvk_solver_opts* opts, pvk_solve_info* out) {
     const int n = m->n;
@@ -2494,23 +2405,13 @@ static int solve_newton(pvk_model* m, double* u,
     double* nb2    = (double*)pvk__malloc(sizeof(double) * n);
     double* pb2    = (double*)pvk__malloc(sizeof(double) * n);
     double* rn2    = (double*)pvk__malloc(sizeof(double) * n);
-    /* ABI 10（B36）：浮动复合结增广 Newton 的备用 A 副本与第二 RHS；
-     * fr_node<0 时为 NULL（默认路径零开销、逐位不变）。 */
-    double* band_sv = NULL;
-    double* bvec2   = NULL;
-    if (m->fr_node >= 0) {
-        band_sv = (double*)pvk__malloc(sizeof(double) * PVK_BW_W * (size_t)nn);
-        bvec2   = (double*)pvk__malloc(sizeof(double) * nn);
-    }
 
     if (!r || !rtmp || !utmp || !du || !band || !bvec ||
-        !nbuf || !pbuf || !rnet || !nb2 || !pb2 || !rn2 ||
-        (m->fr_node >= 0 && (!band_sv || !bvec2))) {
+        !nbuf || !pbuf || !rnet || !nb2 || !pb2 || !rn2) {
         pvk__free(r); pvk__free(rtmp); pvk__free(utmp); pvk__free(du);
         pvk__free(band); pvk__free(bvec);
         pvk__free(nbuf); pvk__free(pbuf); pvk__free(rnet);
         pvk__free(nb2); pvk__free(pb2); pvk__free(rn2);
-        pvk__free(band_sv); pvk__free(bvec2);
         return PVK_EMEM;
     }
 
@@ -2625,109 +2526,18 @@ static int solve_newton(pvk_model* m, double* u,
             for (int t = 0; t < 3; t++)
                 bvec[3 * i + t] = -r[t * n + i];
 
-        double dVj = 0.0;
-        if (m->fr_node < 0) {
-            if (band_solve(nn, band, bvec) != 0) {
-                if (getenv("PVK_DEBUG"))
-                    fprintf(stderr, "[pvk] band solve failed at it=%d\n", it);
-                status = PVK_ECONV;
-                break;
-            }
-            for (int i = 0; i < n; i++)
-                for (int s = 0; s < 3; s++)
-                    du[s * n + i] = bvec[3 * i + s];
-        } else {
-            /* ABI 10（B36）：增广 Newton（浮动 V_j，双节点电极）。
-             * 系统 [A c; g 0] [du; dV] = [-r; -F]，Schur/bordering：
-             *   A x = -r, A z = c,  dV = (F + g·x)/(g·z),  du = x - z·dV
-             * c 在界面两节点（fi, fi+1）的 φn/φp 四行非零（-1/Vt）；
-             * g=dF/du 局部 4 节点（fi-1..fi+2）× 3 = 12 项。 */
-            int fi = m->fr_node;
-            memcpy(band_sv, band, sizeof(double) * PVK_BW_W * (size_t)nn);
-            memset(bvec2, 0, sizeof(double) * nn);
-            double cval = -1.0 / m->Vt;
-            double pval = +1.0 / m->Vt;   /* ψ 行 ∂r/∂V_j = +1/Vt */
-            bvec2[3 * fi + 0] = pval;
-            bvec2[3 * fi + 1] = cval;
-            bvec2[3 * fi + 2] = cval;
-            bvec2[3 * (fi + 1) + 0] = pval;
-            bvec2[3 * (fi + 1) + 1] = cval;
-            bvec2[3 * (fi + 1) + 2] = cval;
-            if (band_solve(nn, band, bvec) != 0) {
-                if (getenv("PVK_DEBUG"))
-                    fprintf(stderr, "[pvk] fr band solve(x) failed at it=%d\n", it);
-                status = PVK_ECONV;
-                break;
-            }
-            for (int i = 0; i < n; i++)
-                for (int s = 0; s < 3; s++)
-                    du[s * n + i] = bvec[3 * i + s];
-            memcpy(band, band_sv, sizeof(double) * PVK_BW_W * (size_t)nn);
-            if (band_solve(nn, band, bvec2) != 0) {
-                if (getenv("PVK_DEBUG"))
-                    fprintf(stderr, "[pvk] fr band solve(z) failed at it=%d\n", it);
-                status = PVK_ECONV;
-                break;
-            }
-            double F0 = fr_balance_ex(m, u, nbuf, pbuf, NULL);
-            if (getenv("PVK_DEBUG") && it < 2) {
-                double jnL0, jnR0, jpL0, jpR0;
-                fr_edge_fluxes(m, u, nbuf, pbuf, &jnL0, &jnR0, &jpL0, &jpR0);
-                fprintf(stderr,
-                        "[pvk] fr it=%d F0=%.3e jnL=%.3e jnR=%.3e jpL=%.3e jpR=%.3e "
-                        "n=%.3e/%.3e/%.3e/%.3e p=%.3e/%.3e/%.3e/%.3e\n",
-                        it, F0, jnL0, jnR0, jpL0, jpR0,
-                        nbuf[fi-1], nbuf[fi], nbuf[fi+1], nbuf[fi+2],
-                        pbuf[fi-1], pbuf[fi], pbuf[fi+1], pbuf[fi+2]);
-            }
-            double gf[12];
-            for (int lj = 0; lj < 4; lj++) {
-                int jn = fi - 1 + lj;
-                for (int s = 0; s < 3; s++) {
-                    int j = s * n + jn;
-                    double save = u[j];
-                    double hstep = 1e-7 * (fabs(save) > 1.0 ? fabs(save) : 1.0);
-                    u[j] = save + hstep;
-                    double sn = nbuf[jn], sp = pbuf[jn];
-                    node_dens(m, jn, u, &nbuf[jn], &pbuf[jn]);
-                    if (!isfinite(nbuf[jn])) nbuf[jn] = 1e300;
-                    if (!isfinite(pbuf[jn])) pbuf[jn] = 1e300;
-                    double F1 = fr_balance_ex(m, u, nbuf, pbuf, NULL);
-                    gf[lj * 3 + s] = (F1 - F0) / hstep;
-                    u[j] = save;
-                    nbuf[jn] = sn; pbuf[jn] = sp;
-                }
-            }
-            double gx = 0.0, gz = 0.0;
-            for (int lj = 0; lj < 4; lj++) {
-                int jn = fi - 1 + lj;
-                for (int s = 0; s < 3; s++) {
-                    gx += gf[lj * 3 + s] * du[s * n + jn];
-                    gz += gf[lj * 3 + s] * bvec2[3 * jn + s];
-                }
-            }
-            if (!isfinite(gx) || !isfinite(gz) || !isfinite(F0) ||
-                fabs(gz) < 1e-300) {
-                if (getenv("PVK_DEBUG"))
-                    fprintf(stderr, "[pvk] fr schur singular it=%d F=%.3e gz=%.3e\n",
-                            it, F0, gz);
-                status = PVK_ECONV;
-                break;
-            }
-            dVj = (F0 + gx) / gz;
-            if (getenv("PVK_DEBUG") && it < 2)
-                fprintf(stderr, "[pvk] fr it=%d gx=%.3e gz=%.3e F0=%.3e dVj=%.3e Vj=%.6f\n",
-                        it, gx, gz, F0, dVj, m->fr_V);
-            if (!isfinite(dVj)) {
-                status = PVK_ECONV;
-                break;
-            }
-            if (dVj > 1.5) dVj = 1.5;
-            if (dVj < -1.5) dVj = -1.5;
-            for (int i = 0; i < n; i++)
-                for (int s = 0; s < 3; s++)
-                    du[s * n + i] -= bvec2[3 * i + s] * dVj;
+        /* ABI 10（B36-C2）：浮动电极 V_j 由外层标量迭代给定（m->fr_V 固定），
+         * 内层是标准 3n 线性系统：界面对两节点是 Dirichlet 行，直接复用
+         * 带状 LU，不再需要增广未知量/Schur。 */
+        if (band_solve(nn, band, bvec) != 0) {
+            if (getenv("PVK_DEBUG"))
+                fprintf(stderr, "[pvk] band solve failed at it=%d\n", it);
+            status = PVK_ECONV;
+            break;
         }
+        for (int i = 0; i < n; i++)
+            for (int s = 0; s < 3; s++)
+                du[s * n + i] = bvec[3 * i + s];
 
         double dumax = 0.0;
         for (int i = 0; i < nn; i++) {
@@ -2738,17 +2548,15 @@ static int solve_newton(pvk_model* m, double* u,
             if (v > dumax) dumax = v;
         }
         if (m->fr_node >= 0 && getenv("PVK_DEBUG") && (it < 5 || it % 10 == 0))
-            fprintf(stderr, "[pvk] it=%d fr dVj=%.4e dumax=%.3e Vj=%.6f\n",
-                    it, dVj, dumax, m->fr_V);
+            fprintf(stderr, "[pvk] it=%d fr fixed Vj=%.6f dumax=%.3e\n",
+                    it, m->fr_V, dumax);
 
         /* ---- 回溯线搜索 ---- */
         double alpha = alpha0;
         double rn_new = rn;
         int accepted = 0;
-        double vj_save = m->fr_V;
         for (int t = 0; t < 16; t++) {
             for (int i = 0; i < nn; i++) utmp[i] = u[i] + alpha * du[i];
-            if (m->fr_node >= 0) m->fr_V = vj_save + alpha * dVj;
             rn_new = residual(m, utmp, rtmp, nb2, pb2, rn2, NULL, NULL);
             if (isfinite(rn_new) && rn_new <= rn * (1.0 - 1e-4 * alpha)) {
                 accepted = 1;
@@ -2758,13 +2566,8 @@ static int solve_newton(pvk_model* m, double* u,
             alpha *= 0.5;
         }
         if (!accepted) {
-            if (getenv("PVK_DEBUG")) {
+            if (getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] line search failed at it=%d rn=%.3e\n", it, rn);
-                if (m->fr_node >= 0)
-                    fprintf(stderr, "[pvk]   fr linsearch: dVj=%.3e dumax=%.3e alpha_end=%.3e rn_last=%.3e Vj=%.6f\n",
-                            dVj, dumax, alpha, rn_new, m->fr_V);
-            }
-            if (m->fr_node >= 0) m->fr_V = vj_save;
             status = PVK_ECONV;
             break;
         }
@@ -2826,18 +2629,8 @@ static int solve_newton(pvk_model* m, double* u,
                     fprintf(stderr, "[pvk] conserve reject it=%d imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
                             it, imb, jl, jr, conserve_tol);
             }
-            int frok = 1;
-            double frF = 0.0;
-            if (m->fr_node >= 0) {
-                frF = fr_balance(m, u, nb2, pb2, rn2);
-                frok = (isfinite(frF) && fabs(frF) < 1e-3) ? 1 : 0;
-                if (!fr_conserve_ok(m, u, NULL, NULL)) frok = 0;
-            }
-            if (rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2 && cok && frok)
+            if (rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2 && cok)
                 converged = 1;
-            if (m->fr_node >= 0 && getenv("PVK_DEBUG"))
-                fprintf(stderr, "[pvk] relaxed check: rel=%.2e rn=%.2e hid=%.2e frF=%.2e frok=%d\n",
-                        rel_now, rn, hid_now, frF, frok);
             if (converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] relaxed accept: rel=%.2e rn=%.2e hid=%.2e\n",
                         rel_now, rn, hid_now);
@@ -2858,17 +2651,7 @@ static int solve_newton(pvk_model* m, double* u,
                     fprintf(stderr, "[pvk] 步长停滞 conserve reject imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
                             imb, jl, jr, conserve_tol);
             }
-            int frok2 = 1;
-            double frF2 = 0.0;
-            if (m->fr_node >= 0) {
-                frF2 = fr_balance(m, u, nb2, pb2, rn2);
-                frok2 = (isfinite(frF2) && fabs(frF2) < 1e-2) ? 1 : 0;
-                if (!fr_conserve_ok(m, u, NULL, NULL)) frok2 = 0;
-            }
-            converged = (rel_now < 1e-2 && hid_now < 1e-2 && cok && frok2) ? 1 : 0;
-            if (m->fr_node >= 0 && getenv("PVK_DEBUG"))
-                fprintf(stderr, "[pvk] stagnation: rel=%.2e hid=%.2e frF=%.2e frok=%d Vj=%.6f Vapp=%.4f\n",
-                        rel_now, hid_now, frF2, frok2, m->fr_V, m->V_app);
+            converged = (rel_now < 1e-2 && hid_now < 1e-2 && cok) ? 1 : 0;
             if (!converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] 步长停滞但 rel=%.3e hid=%.3e，判为未收敛\n",
                         rel_now, hid_now);
@@ -2918,7 +2701,6 @@ static int solve_newton(pvk_model* m, double* u,
     pvk__free(band); pvk__free(bvec);
     pvk__free(nbuf); pvk__free(pbuf); pvk__free(rnet);
     pvk__free(nb2); pvk__free(pb2); pvk__free(rn2);
-    pvk__free(band_sv); pvk__free(bvec2);
     return status;
 }
 
@@ -3353,6 +3135,23 @@ static void equilibrium_guess(pvk_ctx* ctx, const pvk_device* dev,
  * 实测真正的瓶颈在吸收层一侧：1.87 eV 价带台阶把空穴堆在紧邻界面
  * 的头几个自由节点上（正偏 1.3 V 时 p≈9e18），那里 SG 通量的截断误差
  * 让空穴连续性行的相对残差卡在 0.6 左右，Newton 再也压不下去。 */
+/* ABI 10（B36-C2）：层中性平衡密度（只依赖材料/掺杂）。fr 路径的接触层
+ * 掩码用它在所有偏压/光强下保持一致；默认路径仍用 eq_dens(u[i])。 */
+static void layer_neutral_dens(const pvk_model* m, int i,
+                               double* nout, double* pout) {
+    double un = neutral_u(m->Nc[i], m->Nv[i], m->chi[i], m->Eg[i],
+                          m->Nd[i], m->Na[i], m->Vt);
+    double en = clampd(un + m->chi[i] / m->Vt, -280.0, 280.0);
+    double ep = clampd(-(un + (m->chi[i] + m->Eg[i]) / m->Vt), -280.0, 280.0);
+    if (m->fd_enable) {
+        *nout = m->Nc[i] * fd_half(en);
+        *pout = m->Nv[i] * fd_half(ep);
+    } else {
+        *nout = m->Nc[i] * exp(en);
+        *pout = m->Nv[i] * exp(ep);
+    }
+}
+
 static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) {
     int n = m->n;
     memset(m->cpl, 0, sizeof(unsigned char) * (size_t)n);
@@ -3385,7 +3184,11 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
              * 的 Schottky Dirichlet 边界承担，主体保留完整漂移扩散）。 */
             if (m->org_flags && m->org_flags[i]) break;
             double nn, pp, thr;
-            eq_dens(m, i, u[i], &nn, &pp);
+            /* ABI 10（B36-C2）：fr 路径用实际密度（含准费米劈裂）。暖启动
+             * 平移保持 u+φ 不变，判据不受偏压/温启动 ψ 平移影响；默认路径
+             * 仍用 eq_dens（逐位不变）。 */
+            if (m->fr_node >= 0) layer_neutral_dens(m, i, &nn, &pp);
+            else eq_dens(m, i, u[i], &nn, &pp);
             thr = 1e3 * (m->ni[i] > 1.0 ? m->ni[i] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
             if (fmin(nn, pp) > minor_floor) break;  /* 少子可解：留给漂移扩散 */
@@ -3401,7 +3204,8 @@ static void mark_contact_layer(pvk_ctx* ctx, pvk_model* m, double* u, int warm) 
         for (; j >= 0 && !m->bc[j] && m->node_layer[j] == lay; j--) {
             if (m->org_flags && m->org_flags[j]) break;
             double nn, pp, thr;
-            eq_dens(m, j, u[j], &nn, &pp);
+            if (m->fr_node >= 0) layer_neutral_dens(m, j, &nn, &pp);
+            else eq_dens(m, j, u[j], &nn, &pp);
             thr = 1e3 * (m->ni[j] > 1.0 ? m->ni[j] : 1.0);
             if (!(fmax(nn, pp) > thr)) break;
             if (fmin(nn, pp) > minor_floor) break;  /* 同上：半导体层不整层钉 */
@@ -3534,12 +3338,19 @@ static void initial_guess(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
             /* ABI 10（B36）：浮动欧姆电极节点（ψ、φn、φp 全钉） */
             if (m->fr_node >= 0) {
                 double uv = m->fr_V / m->Vt;
-                u[m->fr_node]         = m->fr_un0 - uv;
-                u[m->fr_node + 1]     = m->fr_un1 - uv;
-                u[n + m->fr_node]     = uv;
-                u[n + m->fr_node + 1] = uv;
-                u[2*n + m->fr_node]     = uv;
-                u[2*n + m->fr_node + 1] = uv;
+                int f0 = m->fr_node, f1 = f0 + 1;
+                u[f0] = m->fr_un0 - uv;
+                u[f1] = m->fr_un1 - uv;
+                if (m->Nd[f0] >= m->Na[f0]) {
+                    u[n + f0] = uv;   u[2*n + f0] = u[2*n + f0 - 1];
+                } else {
+                    u[2*n + f0] = uv; u[n + f0] = u[n + f0 - 1];
+                }
+                if (m->Nd[f1] >= m->Na[f1]) {
+                    u[n + f1] = uv;   u[2*n + f1] = u[2*n + f1 + 1];
+                } else {
+                    u[2*n + f1] = uv; u[n + f1] = u[n + f1 + 1];
+                }
             }
             /* 掩码在首次冷启动时按平衡态冻结，暖启动只套用，不重算。
              * 收缩时被释放的节点由 mark_contact_layer 内部改初值。 */
@@ -3620,15 +3431,22 @@ static void initial_guess(pvk_ctx* ctx, const pvk_device* dev, pvk_model* m,
         u[n + i]     = m->wn_bc[e];
         u[2*n + i]   = m->wp_bc[e];
     }
-    /* ABI 10（B36）：浮动欧姆电极节点（ψ、φn、φp 全钉） */
+    /* ABI 10（B36-C2）：浮动欧姆电极节点（选择性接触口径） */
     if (m->fr_node >= 0) {
         double uv = m->fr_V / m->Vt;
-        u[m->fr_node]         = m->fr_un0 - uv;
-        u[m->fr_node + 1]     = m->fr_un1 - uv;
-        u[n + m->fr_node]     = uv;
-        u[n + m->fr_node + 1] = uv;
-        u[2*n + m->fr_node]     = uv;
-        u[2*n + m->fr_node + 1] = uv;
+        int f0 = m->fr_node, f1 = f0 + 1;
+        u[f0] = m->fr_un0 - uv;
+        u[f1] = m->fr_un1 - uv;
+        if (m->Nd[f0] >= m->Na[f0]) {
+            u[n + f0] = uv;   u[2*n + f0] = u[2*n + f0 - 1];
+        } else {
+            u[2*n + f0] = uv; u[n + f0] = u[n + f0 - 1];
+        }
+        if (m->Nd[f1] >= m->Na[f1]) {
+            u[n + f1] = uv;   u[2*n + f1] = u[2*n + f1 + 1];
+        } else {
+            u[2*n + f1] = uv; u[n + f1] = u[n + f1 + 1];
+        }
     }
 
     mark_contact_layer(ctx, m, u, 0);
@@ -3883,8 +3701,8 @@ static int same_optics_inputs(const pvk_ctx* ctx, const pvk_device* dev,
     return 1;
 }
 
-PVK_API int pvk_solve_dc(pvk_ctx* ctx,
-                         const pvk_device* dev,
+static int solve_dc_core(pvk_ctx* ctx,
+                          const pvk_device* dev,
                          const pvk_optics_in* opt,
                          const pvk_bias* bias,
                          pvk_solve_info* out_info) {
@@ -4326,7 +4144,7 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
         pvk_solve_info r2;
         memset(&r2, 0, sizeof(r2));
         r2.n = n;
-        if (pvk_solve_dc(ctx, dev, opt, bias, &r2) == PVK_OK && r2.converged) {
+        if (solve_dc_core(ctx, dev, opt, bias, &r2) == PVK_OK && r2.converged) {
             info = r2;
             info.v_applied = V_app;
             from_retry = 1;
@@ -4363,7 +4181,7 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
             pvk_solve_info hi;
             memset(&hi, 0, sizeof(hi));
             hi.n = n;
-            int rc = pvk_solve_dc(ctx, dev, opt, &b_hi, &hi);
+            int rc = solve_dc_core(ctx, dev, opt, &b_hi, &hi);
             ctx->contact_mode = 0;
             ctx->have_solution = 0;     /* 目标接触第一次重试走冷启动 */
             if (rc == PVK_OK && hi.converged) {
@@ -4375,7 +4193,7 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
                     pvk_solve_info rt;
                     memset(&rt, 0, sizeof(rt));
                     rt.n = n;
-                    rc = pvk_solve_dc(ctx, dev, opt, bias, &rt);
+                    rc = solve_dc_core(ctx, dev, opt, bias, &rt);
                     if (rc == PVK_OK && rt.converged) {
                         info = rt;
                         info.v_applied = V_app;
@@ -4413,7 +4231,7 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
          * 只有几 mA，所以阈值保守地取 10 mA/cm²。但 Voc 附近是指数段，
          * 20 mV 内 |J| 就能涨好几倍（1.28→1.30 实测 -3.06→+22.8），
          * 所以只有 |J| 缩到前一点的 20% 以下（死解特征）才判为跳支。 */
-        int branch_jump = had_prev && fabs(V_app - V_prev0) < 0.1 &&
+        int branch_jump = (m.fr_node < 0) && had_prev && fabs(V_app - V_prev0) < 0.1 &&
                           isfinite(J_prev) && fabs(J_prev) > 1.0 &&
                           J * J_prev < 0.0 &&
                           fabs(J) < 0.2 * fabs(J_prev) &&
@@ -4469,6 +4287,220 @@ PVK_API int pvk_solve_dc(pvk_ctx* ctx,
                        V_app, info.residual, info.iterations);
     }
     return PVK_OK;
+}
+
+/* ─────────────────────────────────────────────────────────────────────
+ * ABI 10（B36-C2）：内部浮动电极的外层标量 V_j 迭代
+ *
+ * 固定 V_j 时，界面两侧节点（fr_node / fr_node+1）全部按 Dirichlet 钉死
+ * （ψ=各层电中性值随 Vj 平移、φn=φp=Vj），两子电池在界面处完全解耦，
+ * 内层直接走标准 3n 带状 Newton（无增广未知量、无 Schur 抵消）。
+ * 外层调 V_j 使终端电流差 f(V_j)=J_cathode(V_j)−J_anode(V_j)=0，等价于
+ * 界面净流入为 0（=Atlas com 电极 resist=1e16 浮动、零外部电流）。
+ * 求解器：先从 warm 点（或 0）单边扩步找变号 bracket，再割线+二分保护。
+ * ───────────────────────────────────────────────────────────────────── */
+typedef struct {
+    double vj, f, jl, jr;
+    pvk_solve_info info;
+} fr_pt;
+
+static int fr_eval_vj(pvk_ctx* ctx, const pvk_device* dev,
+                      const pvk_optics_in* opt, const pvk_bias* bias,
+                      double vj_target, fr_pt* out, double vstep) {
+    const double V_app = bias->anode_V - bias->cathode_V;
+    const int n = ctx->mesh.n_node;
+    double last_good = ctx->have_solution ? ctx->fr_vj : vj_target;
+    double vj_cur = ctx->have_solution ? ctx->fr_vj : vj_target;
+    double dv = vj_target - vj_cur;
+    int nst = 1;
+    if (ctx->have_solution && vstep > 0.0 && fabs(dv) > vstep) {
+        double ad = fabs(dv);
+        nst = (int)(ad / vstep);
+        if ((double)nst * vstep < ad) nst++;
+        if (nst > 40) nst = 40;
+    }
+    pvk_solve_info info;
+    memset(&info, 0, sizeof(info));
+    for (int k = 1; k <= nst; k++) {
+        double vk = vj_cur + dv * (double)k / (double)nst;
+        if (k == nst) vk = vj_target;
+        ctx->fr_vj = vk;
+        memset(&info, 0, sizeof(info));
+        info.n = n;
+        int rc = solve_dc_core(ctx, dev, opt, bias, &info);
+        if (rc != PVK_OK || !info.converged) {
+            ctx->fr_vj = last_good;
+            return 0;
+        }
+        if (ctx->have_solution) last_good = vk;
+    }
+
+    /* 终端电流（与 fill_fields 同式，用当前收敛场量重建 u） */
+    double jl = 0.0, jr = 0.0;
+    {
+        pvk_model m;
+        memset(&m, 0, sizeof(m));
+        if (model_init(ctx, dev, &m, V_app, 0, 1.0) != PVK_OK) {
+            model_free(&m);
+            return 0;
+        }
+        double* u = (double*)pvk__malloc(sizeof(double) * 3 * (size_t)n);
+        if (!u) {
+            model_free(&m);
+            return 0;
+        }
+        /* 暖启动读回 PSI/PHIN/PHIP，并重建接触层掩码（cpl，终端电流
+         * 定位依赖它；mark_contact_layer 只需 u 的平衡态密度）。 */
+        initial_guess(ctx, dev, &m, u, 1);
+        int ok = terminal_currents(&m, u, &jl, &jr);
+        pvk__free(u);
+        model_free(&m);
+        if (!ok) return 0;
+    }
+    out->vj = vj_target;
+    out->jl = jl;
+    out->jr = jr;
+    out->f = jl - jr;
+    out->info = info;
+    return 1;
+}
+
+static int fr_outer_solve(pvk_ctx* ctx, const pvk_device* dev,
+                          const pvk_optics_in* opt, const pvk_bias* bias,
+                          pvk_solve_info* out_info) {
+    const double V_app = bias->anode_V - bias->cathode_V;
+    const double VS = 0.25;          /* 内层单步最大 ΔVj (V) */
+    const double F_ABS = 0.005;      /* 电流平衡绝对容差 (mA/cm²) */
+    const double F_REL = 1e-3;
+    fr_pt p0, p1, pv;
+    memset(&p0, 0, sizeof(p0));
+    memset(&p1, 0, sizeof(p1));
+    memset(&pv, 0, sizeof(pv));
+
+    double v0 = ctx->have_solution ? ctx->fr_vj : 0.0;
+    if (!fr_eval_vj(ctx, dev, opt, bias, v0, &p0, VS)) {
+        if (ctx->have_solution && fabs(v0) > 1e-9) {
+            ctx->have_solution = 0;
+            v0 = 0.0;
+            if (!fr_eval_vj(ctx, dev, opt, bias, v0, &p0, 0.0)) goto fail;
+        } else goto fail;
+    }
+    double ftol = fmax(F_ABS, F_REL * fmax(fabs(p0.jl), fabs(p0.jr)));
+    if (getenv("PVK_DEBUG"))
+        fprintf(stderr, "[pvk] fr outer V=%.4f init vj=%.5f Jc=%.5f Ja=%.5f f=%.5f\n",
+                V_app, p0.vj, p0.jl, p0.jr, p0.f);
+    if (fabs(p0.f) <= ftol) { pv = p0; goto final; }
+
+    /* 方向探测：f(Vj) 的单调方向事先未知（本栈 Jc 随 Vj 增而减、Ja 随
+     * Vj 增而增，f 递减）。先在 v0±h 各探一步：有变号直接用；否则沿
+     * |f| 减小的一侧扩步找变号点。 */
+    int have_b = 0;
+    {
+        double h = 0.1;
+        double cand[2] = { p0.vj + h, p0.vj - h };
+        fr_pt best = p0;
+        for (int q = 0; q < 2 && !have_b; q++) {
+            if (fabs(cand[q]) > 2.0) continue;
+            fr_pt pt;
+            if (!fr_eval_vj(ctx, dev, opt, bias, cand[q], &pt, VS)) continue;
+            if (getenv("PVK_DEBUG"))
+                fprintf(stderr, "[pvk] fr outer  try vj=%.5f Jc=%.5f Ja=%.5f f=%.5f\n",
+                        pt.vj, pt.jl, pt.jr, pt.f);
+            if (pt.f == 0.0 || ((pt.f < 0.0) != (p0.f < 0.0))) {
+                p1 = pt; have_b = 1; break;
+            }
+            if (fabs(pt.f) < fabs(best.f)) best = pt;
+        }
+        if (!have_b) {
+            int dir = (best.vj >= p0.vj) ? +1 : -1;
+            fr_pt anchor = best;
+            h = 0.2;
+            for (int k = 0; k < 12 && !have_b; k++) {
+                double v1 = anchor.vj + dir * h;
+                if (fabs(v1) > 2.0) break;
+                fr_pt pt;
+                if (fr_eval_vj(ctx, dev, opt, bias, v1, &pt, VS)) {
+                    if (getenv("PVK_DEBUG"))
+                        fprintf(stderr, "[pvk] fr outer  try vj=%.5f Jc=%.5f Ja=%.5f f=%.5f\n",
+                                pt.vj, pt.jl, pt.jr, pt.f);
+                    if (pt.f == 0.0 || ((pt.f < 0.0) != (anchor.f < 0.0))) {
+                        p0 = anchor; p1 = pt; have_b = 1; break;
+                    }
+                    if (fabs(pt.f) < fabs(anchor.f)) anchor = pt;
+                }
+                h *= 1.5;
+            }
+        }
+    }
+    if (!have_b) goto fail;
+
+    {
+        fr_pt a = p0, b = p1;
+        if (a.vj > b.vj) { fr_pt t = a; a = b; b = t; }
+        for (int it = 0; it < 30; it++) {
+            ftol = fmax(F_ABS, F_REL * fmax(fabs(a.jl), fabs(a.jr)));
+            if (fabs(a.f) <= ftol) { pv = a; break; }
+            if (fabs(b.f) <= ftol) { pv = b; break; }
+            if (fabs(b.vj - a.vj) < 2e-4) {
+                pv = (fabs(a.f) <= fabs(b.f)) ? a : b;
+                break;
+            }
+            double v = a.vj + (b.vj - a.vj) * a.f / (a.f - b.f);
+            double lo = a.vj + 0.05 * (b.vj - a.vj);
+            double hi = b.vj - 0.05 * (b.vj - a.vj);
+            if (!isfinite(v) || v < lo || v > hi) v = 0.5 * (a.vj + b.vj);
+            fr_pt pv2;
+            if (!fr_eval_vj(ctx, dev, opt, bias, v, &pv2, VS)) {
+                v = 0.5 * (a.vj + b.vj);
+                if (!fr_eval_vj(ctx, dev, opt, bias, v, &pv2, VS)) goto fail;
+            }
+            if (getenv("PVK_DEBUG"))
+                fprintf(stderr, "[pvk] fr outer  it=%d vj=%.5f Jc=%.5f Ja=%.5f f=%.5f\n",
+                        it, pv2.vj, pv2.jl, pv2.jr, pv2.f);
+            if ((pv2.f < 0.0) == (a.f < 0.0)) a = pv2; else b = pv2;
+            if (it == 29) pv = (fabs(a.f) <= fabs(b.f)) ? a : b;
+        }
+    }
+
+final:
+    /* 保证 ctx 里的场量/状态就是最终 Vj* 的解（最后评估点可能不是 pv） */
+    if (!ctx->have_solution || fabs(ctx->fr_vj - pv.vj) > 1e-12) {
+        fr_pt pf;
+        if (!fr_eval_vj(ctx, dev, opt, bias, pv.vj, &pf, 0.0)) goto fail;
+        pv = pf;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    *out_info = pv.info;
+    out_info->n = ctx->mesh.n_node;
+    out_info->v_applied = V_app;
+    out_info->converged = 1;
+    out_info->J_total_mA_cm2 = 0.5 * (pv.jl + pv.jr);
+    if (getenv("PVK_DEBUG"))
+        fprintf(stderr, "[pvk] fr outer done V=%.4f vj*=%.5f Jc=%.5f Ja=%.5f\n",
+                V_app, pv.vj, pv.jl, pv.jr);
+    return PVK_OK;
+
+fail:
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->n = ctx->mesh.n_node;
+    out_info->v_applied = V_app;
+    out_info->converged = 0;
+    out_info->J_total_mA_cm2 = NAN;
+    pvk__set_error(ctx, PVK_ECONV,
+                   "fr outer Vj iteration failed: V=%.4f", V_app);
+    return PVK_OK;
+}
+
+PVK_API int pvk_solve_dc(pvk_ctx* ctx,
+                         const pvk_device* dev,
+                         const pvk_optics_in* opt,
+                         const pvk_bias* bias,
+                         pvk_solve_info* out_info) {
+    if (!ctx || !dev || !opt || !bias || !out_info) return PVK_EINVAL;
+    if (dev->n_layers <= 0 || dev->layers == NULL) return PVK_EINVAL;
+    if (ctx->fr_enable)
+        return fr_outer_solve(ctx, dev, opt, bias, out_info);
+    return solve_dc_core(ctx, dev, opt, bias, out_info);
 }
 
 PVK_API int pvk_sweep_dc(pvk_ctx* ctx,
