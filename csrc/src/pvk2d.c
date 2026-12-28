@@ -2300,9 +2300,21 @@ static int pvk2d_newton(pvk2d_ctx* c, double V, const double* G,
                 }
             }
         }
+        if (!isfinite(rt) || !isfinite(upd_full)) return 0;
         if (rt < 1e-30) rt = 1e-30;
         upd = lam * upd_full;
         *res_out = rt; *it_out = it + 1;
+        /* B38：NaN/Inf 守卫。NaN 传播后 (NaN < tol) 为假，但 sch/ust 的
+         * (rt < 1e-8)/(rt < 1e-7) 在 rt 钳位后可能误判；rt/upd 或状态非
+         * 有限时直接判失败（不把坏解当收敛；E4.30：WY009 Cu2O 9e20 假收敛
+         * rc=0 res=1.1e-16 但 state 全 NaN）。 */
+        {
+            int fi;
+            for (fi = 0; fi < N; ++fi) {
+                if (!isfinite(psi[fi]) || !isfinite(Yn[fi]) || !isfinite(Zp[fi]))
+                    return 0;
+            }
+        }
         if (c->sch_mask && rt < 1e-8) return 1;
         if (c->ust_mask && c->ust_scale > 0.0 && rt < 1e-7) return 1;   /* B33：UST 残差平台 */
         if (upd < tol) return 1;
