@@ -2431,6 +2431,25 @@ static int solve_newton(pvk_model* m, double* u,
             if (end != env && isfinite(v) && v > 0.0) conserve_tol = v;
         }
     }
+    /* B38 opt-in（PVK_FR_STRICT，默认未设=旧路径逐位不变）：fr 外层在内层
+     * 求固定 V_j 的解时，对施加偏压 V_app 超过阈值的点禁用两条宽松放行
+     * ——relaxed-accept (rel<1e-3 && rn<1e3，高偏压 1D C2 伪支的来源) 与
+     * 「步长停滞」(alpha*dumax<1e-7 且 rel<1e-2)，只保留 rn<tol 严格收敛。
+     * 阈值：PVK_FR_STRICT=1 → 1.62 V（1D C2 首个伪支点）；env 值 >1 时取该
+     * 值作阈值。≤ 阈值 的偏压点路径不变（逐位一致），只拒 > 阈值 的伪支点。
+     * 仅 fr（m->fr_node>=0）路径读取；非 fr 1D 默认路径不受影响。 */
+    int fr_strict = 0;
+    if (m->fr_node >= 0) {   /* 仅 fr 浮动复合接触时读取；非 fr 路径不影响 */
+        const char* env = getenv("PVK_FR_STRICT");
+        if (env && env[0]) {
+            char* end = NULL;
+            double v = strtod(env, &end);
+            if (end != env && isfinite(v) && v > 0.0) {
+                double thr = (v > 1.0) ? v : 1.62;
+                if (fabs(m->V_app) > thr) fr_strict = 1;   /* fr 路径 V_app 可为负 */
+            }
+        }
+    }
 
     double rn = residual(m, u, r, nbuf, pbuf, rnet, NULL, NULL);
     if (m->conmob) {
@@ -2629,7 +2648,7 @@ static int solve_newton(pvk_model* m, double* u,
                     fprintf(stderr, "[pvk] conserve reject it=%d imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
                             it, imb, jl, jr, conserve_tol);
             }
-            if (rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2 && cok)
+            if (!fr_strict && rel_now < 1e-3 && rn < 1e3 && hid_now < 1e-2 && cok)
                 converged = 1;
             if (converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] relaxed accept: rel=%.2e rn=%.2e hid=%.2e\n",
@@ -2651,7 +2670,7 @@ static int solve_newton(pvk_model* m, double* u,
                     fprintf(stderr, "[pvk] 步长停滞 conserve reject imb=%.3e (cath=%.5g an=%.5g tol=%.3g)\n",
                             imb, jl, jr, conserve_tol);
             }
-            converged = (rel_now < 1e-2 && hid_now < 1e-2 && cok) ? 1 : 0;
+            converged = (!fr_strict && rel_now < 1e-2 && hid_now < 1e-2 && cok) ? 1 : 0;
             if (!converged && getenv("PVK_DEBUG"))
                 fprintf(stderr, "[pvk] 步长停滞但 rel=%.3e hid=%.3e，判为未收敛\n",
                         rel_now, hid_now);
